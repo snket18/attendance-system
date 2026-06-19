@@ -21,7 +21,7 @@ const $ = id => document.getElementById(id);
 const elFps        = $('val-fps');
 const elScore      = $('val-score');
 const elEmotion    = $('val-emotion');
-const elGaze       = $('val-gaze');
+const elGazeInline = $('gaze-inline');
 const elBoredom    = $('val-boredom');
 const elBoredomBar = $('boredom-bar-fill');
 const elPresent    = $('val-present');
@@ -32,7 +32,7 @@ const elClock      = $('session-clock');
 const elRosterList = $('roster-list');
 const elRosterEmpty= $('roster-empty');
 const elRosterCount= $('roster-count');
-const elPhoneAlerts= $('badge-phone');   // phone-alert badge (may be null until DOM ready)
+const elPhoneAlerts= $('badge-phone');
 
 /* ══════════════════════════════════════════════════════════════
    Chart.js — Class Focus Timeline
@@ -46,8 +46,8 @@ const focusChart = new Chart($('focus-chart').getContext('2d'), {
     datasets: [{
       label          : 'Class Avg Focus',
       data           : [],
-      borderColor    : '#06b6d4',
-      backgroundColor: 'rgba(6,182,212,0.08)',
+      borderColor    : '#38bdf8',
+      backgroundColor: 'rgba(56,189,248,0.08)',
       borderWidth    : 2,
       pointRadius    : 0,
       tension        : 0.4,
@@ -99,8 +99,8 @@ function pushChartPoint(focusScore) {
   // Colour the line based on the mean focus of the visible window
   const vis  = ds.datasets[0].data;
   const mean = vis.reduce((a, b) => a + b, 0) / vis.length;
-  ds.datasets[0].borderColor     = mean >= 60 ? '#06b6d4' : '#f59e0b';
-  ds.datasets[0].backgroundColor = mean >= 60 ? 'rgba(6,182,212,0.08)' : 'rgba(245,158,11,0.08)';
+  ds.datasets[0].borderColor     = mean >= 60 ? '#38bdf8' : '#fbbf24';
+  ds.datasets[0].backgroundColor = mean >= 60 ? 'rgba(56,189,248,0.08)' : 'rgba(251,191,36,0.08)';
 
   focusChart.update('none');
 }
@@ -164,19 +164,17 @@ function applyMetrics(m) {
   /* Dominant emotion */
   elEmotion.textContent = m.emotion ?? '—';
 
-  /* Gaze status */
+  /* Gaze — shown inline on camera bar */
   const gazeState = m.gaze_state ?? m.gaze ?? '—';
-  elGaze.textContent = gazeState;
-  elGaze.className   = 'live-value' +
-    (gazeState === 'Centered' ? ' gaze-centered' : ' gaze-distracted');
+  if (elGazeInline) elGazeInline.textContent = `Gaze: ${gazeState}`;
 
   /* Room boredom */
   const bPct = ((m.boredom ?? 0) * 100);
   elBoredom.textContent = `${bPct.toFixed(0)}%`;
   elBoredomBar.style.width      = `${Math.min(bPct, 100)}%`;
   elBoredomBar.style.background = bPct > 60
-    ? '#ef4444'
-    : bPct > 35 ? '#f59e0b' : '#06b6d4';
+    ? 'linear-gradient(90deg,#f87171,#ef4444)'
+    : bPct > 35 ? 'linear-gradient(90deg,#fbbf24,#f59e0b)' : 'linear-gradient(90deg,#38bdf8,#6366f1)';
 
   /* Phone alerts */
   const alerts = m.phone_alerts ?? 0;
@@ -214,7 +212,7 @@ async function pollAttendance() {
     /* Update header badge & bottom card */
     elBadgeCount.textContent = total;
     elPresent.textContent    = total;
-    elRosterCount.textContent = `${total} student${total !== 1 ? 's' : ''}`;
+    elRosterCount.textContent = `${total} STUDENT${total !== 1 ? 'S' : ''}`;
 
     /* Show / hide empty placeholder */
     elRosterEmpty.style.display = total === 0 ? 'flex' : 'none';
@@ -232,9 +230,12 @@ async function pollAttendance() {
       const displayTime = timePart ?? s.marked_at ?? '';
 
       li.innerHTML = `
-        <div class="roster-dot"></div>
-        <span class="roster-name">${escHtml(s.name)}</span>
-        <span class="roster-prn">${escHtml(s.prn)}</span>
+        <div class="roster-avatar">${escHtml(s.name.charAt(0).toUpperCase())}</div>
+        <div class="roster-info">
+          <div class="roster-name">${escHtml(s.name)}</div>
+          <div class="roster-prn">PRN: ${escHtml(s.prn)}</div>
+        </div>
+        <div class="roster-present-dot"></div>
         <span class="roster-time">${escHtml(displayTime)}</span>
       `;
       elRosterList.prepend(li);   // newest at top
@@ -298,6 +299,25 @@ $('btn-export-r').addEventListener('click', async () => {
     const d = await r.json();
     showToast(`JSON saved: ${d.path}`, 'success');
   } catch { showToast('Export failed.', 'error'); }
+});
+
+$('btn-enroll').addEventListener('click', async () => {
+  dropMenu.classList.add('hidden');
+  const name = prompt('Enter your name (e.g. Sanket):');
+  if (!name) return;
+  const prn = prompt('Enter your PRN (e.g. 1251130498):');
+  if (!prn) return;
+  showToast('📸 Capturing face...', 'info');
+  try {
+    const r = await fetch('/capture_training', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name: name.trim(), prn: prn.trim() })
+    });
+    const d = await r.json();
+    if (d.status === 'ok') showToast(`✅ ${d.name} enrolled! Photos: ${d.photo_count}`, 'success');
+    else showToast(`❌ ${d.error}`, 'error');
+  } catch { showToast('Enroll failed.', 'error'); }
 });
 
 $('btn-reset').addEventListener('click', async () => {

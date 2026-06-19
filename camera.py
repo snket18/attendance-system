@@ -8,6 +8,14 @@ from collections import Counter, deque
 from datetime import datetime
 
 try:
+    from db import mark_attendance as _db_mark, log_session_record as _db_log, init_db as _db_init
+    _db_init()
+    _DB_ENABLED = True
+except Exception as _e:
+    print(f"[db] Database disabled: {_e}")
+    _DB_ENABLED = False
+
+try:
     from ultralytics import YOLO as _YOLO
     _YOLO_AVAILABLE = True
 except ImportError:
@@ -44,7 +52,7 @@ _PHONE_FOCUS_PENALTY    = 30.0    # extra focus-score penalty per frame, phone-d
 #   Correct match under normal noise:  0 – 139  ← accept these
 #   Wrong cross-person match:          157+      ← reject these
 # 140 sits cleanly between the two populations.
-_LBPH_THRESHOLD = 140.0
+_LBPH_THRESHOLD = 100.0
 
 # Run LBPH recognition only every N frames to keep the video smooth.
 # In between, the previously cached name/PRN is returned instantly.
@@ -87,76 +95,70 @@ def _augment_face(crop: np.ndarray) -> list:
     return out
 
 
+def _process_photo_bytes(image_bytes: bytes):
+    """Decode image bytes → grayscale 200x200 CLAHE face crop. Returns None on failure."""
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return None
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    detected = _face_cascade.detectMultiScale(
+        gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+    if len(detected) > 0:
+        detected = sorted(detected, key=lambda r: r[2]*r[3], reverse=True)
+        x, y, w, h = detected[0]
+        pad = int(max(w, h) * 0.2)
+        fh, fw = gray.shape[:2]
+        x1 = max(0, x - pad); y1 = max(0, y - pad)
+        x2 = min(fw, x + w + pad); y2 = min(fh, y + h + pad)
+        gray = gray[y1:y2, x1:x2]
+    face_crop = cv2.resize(gray, (200, 200))
+    return _CLAHE.apply(face_crop)
+
+
 def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecognizer", bool]:
-    """Scan *_PROFILES_DIR* for Name_PRN images, train an LBPH recognizer.
-
-    File naming convention:  ``vivek_1251130166.jpg``
-    Supports .jpg / .jpeg / .png
-
-    Pipeline per reference image:
-      BGR → Gray → Haar face-detect → 200×200 crop → CLAHE equalize
-      → 7× augmented variants → all fed into LBPH training.
-
-    Returns:
-        names      -- list of display names (title-cased)
-        prns       -- list of PRN strings (parallel to names)
-        recognizer -- trained cv2.face.LBPHFaceRecognizer (or untrained)
-        trained    -- True if at least one face was enrolled
-    """
+    """Load student photos from NeonDB and train LBPH recognizer."""
     names:  list[str] = []
     prns:   list[str] = []
-    faces:  list      = []    # grayscale 200×200 crops (augmented)
-    labels: list[int] = []    # label per crop
+    faces:  list      = []
+    labels: list[int] = []
 
-    os.makedirs(_PROFILES_DIR, exist_ok=True)
-    supported = {".jpg", ".jpeg", ".png"}
+    # Load from DB
+    db_photos = []
+    if _DB_ENABLED:
+        try:
+            from db import get_all_student_photos
+            db_photos = get_all_student_photos()
+            print(f"[enroll] Loaded {len(db_photos)} photo(s) from database.")
+        except Exception as e:
+            print(f"[enroll] DB load failed: {e}")
 
-    for fname in sorted(os.listdir(_PROFILES_DIR)):
-        ext = os.path.splitext(fname)[1].lower()
-        if ext not in supported:
-            continue
+    # Group photos by PRN to assign consistent labels
+    from collections import defaultdict
+    grouped: dict[str, dict] = {}  # prn -> {name, photos}
+    for row in db_photos:
+        prn  = row["prn"]
+        name = row["name"].title()
+        if prn not in grouped:
+            grouped[prn] = {"name": name, "photos": []}
+        grouped[prn]["photos"].append(row["photo"])
 
-        stem  = os.path.splitext(fname)[0]         # e.g. "vivek_1251130166"
-        parts = stem.rsplit("_", 1)                # split on LAST underscore only
-        if len(parts) != 2:
-            print(f"[enroll] Skipping '{fname}' – expected Name_PRN format.")
-            continue
-        name, prn = parts[0].strip(), parts[1].strip()
-
-        img_path = os.path.join(_PROFILES_DIR, fname)
-        bgr      = cv2.imread(img_path)
-        if bgr is None:
-            print(f"[enroll] Cannot read '{fname}' – skipping.")
-            continue
-
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-        # ── Detect the primary face in the reference photo ────────────────
-        detected = _face_cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
-
-        if len(detected) == 0:
-            print(f"[enroll] No Haar face in '{fname}'; using full-image crop.")
-            face_crop = cv2.resize(gray, (200, 200))
-        else:
-            # Sort by area descending → take the largest face in the photo
-            detected = sorted(detected, key=lambda r: r[2]*r[3], reverse=True)
-            x, y, w, h = detected[0]
-            face_crop  = cv2.resize(gray[y:y+h, x:x+w], (200, 200))
-
-        # ── CLAHE equalise (same transform applied at predict time) ───────
-        face_crop = _CLAHE.apply(face_crop)
-
-        # ── Augment → 7 training samples per reference photo ─────────────
-        label    = len(names)            # unique integer for this student
-        variants = _augment_face(face_crop)
-        faces.extend(variants)
-        labels.extend([label] * len(variants))
-
-        names.append(name.title())       # "vivek" → "Vivek"
-        prns.append(prn)
-        print(f"[enroll] {name.title()} (PRN {prn}) – label {label}, "
-              f"{len(variants)} training samples")
+    for prn, data in grouped.items():
+        label   = len(names)
+        name    = data["name"]
+        samples = 0
+        for photo_bytes in data["photos"]:
+            face_crop = _process_photo_bytes(photo_bytes)
+            if face_crop is None:
+                continue
+            variants = _augment_face(face_crop)
+            faces.extend(variants)
+            labels.extend([label] * len(variants))
+            samples += len(variants)
+        if samples > 0:
+            names.append(name)
+            prns.append(prn)
+            print(f"[enroll] {name} (PRN {prn}) – label {label}, {samples} training samples")
 
     # ── Train LBPH ────────────────────────────────────────────────────
     # radius=2, neighbors=16 give a richer histogram than the default (1,8)
@@ -575,13 +577,20 @@ class DataLogger:
             # ── 1. Update in-memory roster ────────────────────────────────
             self._attendance[prn] = entry
 
-            # ── 2. Instantly append to disk (thread-safe) ─────────────────
+            # ── 2. Persist to disk (thread-safe) ──────────────────────────
             with _MASTER_LOCK:
                 with open(_MASTER_ATTENDANCE_PATH, "a",
                           newline="", encoding="utf-8") as fh:
                     csv.DictWriter(fh, fieldnames=_ATTENDANCE_FIELDS).writerow(entry)
             print(f"[attendance] Persisted to disk: {name} (PRN {prn}) "
                   f"@ {entry['marked_at']}")
+
+            # ── 3. Save to NeonDB ──────────────────────────────────────────
+            if _DB_ENABLED:
+                threading.Thread(
+                    target=_db_mark, args=(name, prn, entry["marked_at"]),
+                    daemon=True
+                ).start()
 
     @property
     def attendance_roster(self) -> list[dict]:
@@ -752,12 +761,16 @@ class VideoCamera:
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         # Warm-up: flush initial dark/blank frames
+        # macOS needs extra time after permission grant before frames are readable
+        import time as _time
+        _time.sleep(1.0)
         opened = False
-        for _ in range(30):
+        for _ in range(60):
             ok, _ = self.cap.read()
             if ok:
                 opened = True
                 break
+            _time.sleep(0.05)
 
         if not opened:
             self.cap.release()
@@ -890,28 +903,37 @@ class VideoCamera:
         if state["recog_ctr"] != 0:
             return state["name"], state["prn"]
 
-        # ── Crop face ROI from the full-res frame ─────────────────────────
+        # ── Run Haar cascade on FULL frame (matches enrollment exactly) ──────
         fh, fw = full_frame.shape[:2]
-        xs = np.clip((lms[:, 0] * scale_x).astype(int), 0, fw - 1)
-        ys = np.clip((lms[:, 1] * scale_y).astype(int), 0, fh - 1)
-        x1, y1 = int(xs.min()), int(ys.min())
-        x2, y2 = int(xs.max()), int(ys.max())
+        gray_full = cv2.cvtColor(full_frame, cv2.COLOR_BGR2GRAY)
+        haar_faces = _face_cascade.detectMultiScale(
+            gray_full, scaleFactor=1.1, minNeighbors=4, minSize=(60, 60))
 
-        pad_x = max(20, int((x2 - x1) * 0.20))
-        pad_y = max(20, int((y2 - y1) * 0.20))
-        x1 = max(0, x1 - pad_x);  y1 = max(0, y1 - pad_y)
-        x2 = min(fw, x2 + pad_x); y2 = min(fh, y2 + pad_y)
-
-        crop_bgr = full_frame[y1:y2, x1:x2]
-        if crop_bgr.size == 0 or (x2 - x1) < 50 or (y2 - y1) < 50:
+        if len(haar_faces) == 0:
             return state["name"], state["prn"]
 
-        # ── CLAHE + LBPH predict ─────────────────────────────────────
-        gray_crop = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        # Pick face closest to the MediaPipe landmark centre
+        xs = np.clip((lms[:, 0] * scale_x).astype(int), 0, fw - 1)
+        ys = np.clip((lms[:, 1] * scale_y).astype(int), 0, fh - 1)
+        cx, cy = int(xs.mean()), int(ys.mean())
+        haar_faces = sorted(haar_faces,
+            key=lambda r: abs(r[0]+r[2]//2 - cx) + abs(r[1]+r[3]//2 - cy))
+        x, y, w, h = haar_faces[0]
+
+        pad = int(max(w, h) * 0.2)
+        x1 = max(0, x - pad);  y1 = max(0, y - pad)
+        x2 = min(fw, x + w + pad); y2 = min(fh, y + h + pad)
+
+        gray_crop = gray_full[y1:y2, x1:x2]
+        if gray_crop.size == 0:
+            return state["name"], state["prn"]
         gray_crop = cv2.resize(gray_crop, (200, 200))
         gray_crop = _CLAHE.apply(gray_crop)
 
         label, confidence = self._recognizer.predict(gray_crop)
+
+        name_guess = self._known_names[label] if 0 <= label < len(self._known_names) else "?"
+        print(f"[recog] best={name_guess} conf={confidence:.1f} threshold={_LBPH_THRESHOLD} ready={self._recog_ready}")
 
         if confidence <= _LBPH_THRESHOLD and 0 <= label < len(self._known_names):
             matched_name = self._known_names[label]
@@ -929,8 +951,6 @@ class VideoCamera:
             self._name_streak[matched_name] = \
                 self._name_streak.get(matched_name, 0) + 1
 
-            # Mark present after 3 consecutive recognition-frames – fast but
-            # reliable enough given CLAHE + augmentation pipeline.
             if (self._name_streak[matched_name] >= 3
                     and matched_name not in self._name_attended):
                 self._name_attended.add(matched_name)

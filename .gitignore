@@ -21,3 +21,6 @@ Thumbs.db
 
 # Static upload profiles or generated data
 static/profiles/
+
+# Environment variables (contains DB credentials)
+.env

@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Classroom AI — Teacher Command Center</title>
-  <meta name="description" content="Real-time classroom analytics and automated attendance for teachers." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
@@ -13,10 +12,10 @@
 </head>
 <body>
 
-  <!-- ── Header ─────────────────────────────────────────────── -->
   <header id="app-header">
     <div class="header-left">
-      <h1>SMART CLASSROOM AI <span class="header-divider">//</span> TEACHER COMMAND CENTER</h1>
+      <div class="logo-icon">🎓</div>
+      <h1>SMART CLASSROOM AI <span class="header-divider">//</span> <span class="header-title-accent">TEACHER COMMAND CENTER</span></h1>
     </div>
     <div class="header-right">
       <div class="header-badge" id="present-badge">
@@ -29,22 +28,23 @@
         <span id="badge-faces">0</span>
         <span class="badge-label">DETECTED</span>
       </div>
-      <!-- Phone alert badge: hidden until an alert fires -->
-      <div class="header-badge" id="phone-badge" style="display:none;border-color:rgba(239,68,68,0.5);color:#ef4444">
+      <div class="header-badge" id="phone-badge" style="display:none;border-color:rgba(248,113,113,0.4);color:#f87171">
         <span class="badge-icon">📱</span>
         <span id="badge-phone">0</span>
         <span class="badge-label">PHONE</span>
       </div>
       <div class="session-timer">
-        <span class="badge-icon">⏱</span>
+        <div class="timer-dot"></div>
         <span id="session-clock">00:00:00</span>
       </div>
       <div class="gear-menu">
-        <button id="btn-gear" aria-label="Settings">⚙️</button>
+        <button id="btn-gear" aria-label="Settings">⚙</button>
         <div id="dropdown-menu" class="dropdown-content hidden">
           <button id="btn-report">📋 Session Report</button>
           <button id="btn-export">⬇ Export CSV</button>
           <button id="btn-export-r">⬇ Export JSON</button>
+          <hr>
+          <button id="btn-enroll">📸 Enroll My Face</button>
           <hr>
           <button id="btn-reset" class="danger">↺ Reset Session</button>
         </div>
@@ -52,101 +52,89 @@
     </div>
   </header>
 
-  <!-- ── Main Layout ────────────────────────────────────────── -->
   <main id="bento-grid">
 
-    <!-- Tile A: Live Camera Feed (top-left) -->
+    <!-- Camera -->
     <div class="bento-card" id="tile-camera">
       <div class="card-header">
-        LIVE FEED
+        <span><span class="card-header-icon">📹</span>LIVE FEED</span>
         <span id="val-fps" class="small-mono">— FPS</span>
       </div>
       <div id="video-wrapper">
         <img id="video-stream" src="/video_feed" alt="Live classroom feed" draggable="false" />
-        <!-- face count overlay -->
         <div id="face-overlay-badge">
           <span id="overlay-face-count">0</span> FACES
+        </div>
+        <div class="camera-status-bar">
+          <div class="live-pill">LIVE</div>
+          <span class="live-label">AI VISION ACTIVE</span>
+          <span id="gaze-inline" class="gaze-inline-label">—</span>
         </div>
       </div>
     </div>
 
-    <!-- Tile B: Class Focus Timeline (top-right top half) -->
+    <!-- Chart -->
     <div class="bento-card" id="tile-chart">
       <div class="card-header">
-        CLASS FOCUS TIMELINE
+        <span><span class="card-header-icon">📈</span>CLASS FOCUS TIMELINE</span>
         <span id="val-score" class="small-mono">0%</span>
       </div>
       <div id="chart-wrapper">
-        <canvas id="focus-chart" aria-label="Class average focus score over time"></canvas>
+        <canvas id="focus-chart"></canvas>
       </div>
     </div>
 
-    <!-- Tile C: Live Attendance Roster (top-right bottom half) -->
+    <!-- Roster -->
     <div class="bento-card" id="tile-roster">
       <div class="card-header">
-        LIVE ATTENDANCE LOG
-        <span class="small-mono" id="roster-count">0 students</span>
+        <span><span class="card-header-icon">✅</span>LIVE ATTENDANCE LOG</span>
+        <span class="small-mono" id="roster-count">0 STUDENTS</span>
       </div>
       <div id="roster-body">
         <div id="roster-empty" class="roster-placeholder">
+          <span class="roster-placeholder-icon">🔍</span>
           <span>Waiting for students to be recognised…</span>
         </div>
         <ul id="roster-list"></ul>
       </div>
     </div>
 
-    <!-- Bottom Row: 4 stat cards -->
+    <!-- Bottom 3 stat cards (no gaze) -->
     <div id="bottom-row">
-
-      <!-- Card 1: Students Present -->
       <div class="bento-card small-card" id="card-present">
-        <div class="card-header">STUDENTS PRESENT</div>
+        <div class="card-header"><span class="card-header-icon">👥</span>STUDENTS PRESENT</div>
         <div class="card-value-wrap">
           <span class="live-value" id="val-present">0</span>
+          <span class="stat-sublabel" id="enrolled-label">ENROLLED: —</span>
         </div>
       </div>
-
-      <!-- Card 2: Room Dominant Emotion -->
       <div class="bento-card small-card" id="card-emotion">
-        <div class="card-header">ROOM EMOTION</div>
+        <div class="card-header"><span class="card-header-icon">🧠</span>ROOM EMOTION</div>
         <div class="card-value-wrap">
           <span class="live-value" id="val-emotion">—</span>
         </div>
       </div>
-
-      <!-- Card 3: Gaze Compliance -->
-      <div class="bento-card small-card" id="card-gaze">
-        <div class="card-header">GAZE STATUS</div>
-        <div class="card-value-wrap">
-          <span class="live-value" id="val-gaze">—</span>
-        </div>
-      </div>
-
-      <!-- Card 4: Room Boredom -->
       <div class="bento-card small-card" id="card-boredom">
-        <div class="card-header">ROOM BOREDOM</div>
-        <div class="card-value-wrap" style="flex-direction:column;align-items:stretch;justify-content:center;gap:8px;width:100%">
-          <div style="text-align:center"><span class="live-value" id="val-boredom">0%</span></div>
+        <div class="card-header"><span class="card-header-icon">💤</span>ROOM BOREDOM</div>
+        <div class="card-value-wrap" style="flex-direction:column;align-items:center;gap:8px;width:100%">
+          <span class="live-value" id="val-boredom">0%</span>
           <div id="boredom-bar-wrapper"><div id="boredom-bar-fill"></div></div>
         </div>
       </div>
-
-    </div><!-- /bottom-row -->
+    </div>
 
   </main>
 
   <div id="toast" role="status" aria-live="polite"></div>
 
-  <!-- ── Session Report Modal ───────────────────────────────── -->
+  <!-- Session Report Modal -->
   <div id="report-modal" class="modal-backdrop hidden" hidden>
-    <div class="modal-box" role="dialog" aria-modal="true" aria-label="Session Report">
+    <div class="modal-box" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span>📋 Session Analysis Report</span>
-        <button id="modal-close" class="btn btn-ghost">✕</button>
+        <button id="modal-close">✕</button>
       </div>
-      <div id="modal-body" class="modal-body">
-        <p class="modal-loading">Loading report…</p>
-      </div>
+      <div id="modal-body" class="modal-body"></div>
     </div>
   </div>
 
