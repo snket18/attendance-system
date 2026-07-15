@@ -1,6 +1,6 @@
 /**
  * Smart Classroom AI — Teacher Command Center
- * script.js v3.0.0
+ * script.js v4.0.0  (Phase 2 — SQLite Session Control)
  *
  * Responsibilities:
  *  1. Poll /data_stream (SSE) → update aggregate classroom metrics
@@ -8,7 +8,8 @@
  *  3. Drive Chart.js with rolling class-average focus baseline
  *  4. Session timer
  *  5. Report modal with attendance table + focus analytics
- *  6. Gear menu: export CSV / JSON / report / reset
+ *  6. Gear menu: export CSV / JSON / report / reset / past sessions / admin
+ *  7. Session control bar: teacher × subject selection, Start / End buttons
  */
 
 'use strict';
@@ -21,7 +22,6 @@ const $ = id => document.getElementById(id);
 const elFps        = $('val-fps');
 const elScore      = $('val-score');
 const elEmotion    = $('val-emotion');
-const elGaze       = $('val-gaze');
 const elBoredom    = $('val-boredom');
 const elBoredomBar = $('boredom-bar-fill');
 const elPresent    = $('val-present');
@@ -33,6 +33,14 @@ const elRosterList = $('roster-list');
 const elRosterEmpty= $('roster-empty');
 const elRosterCount= $('roster-count');
 const elPhoneAlerts= $('badge-phone');   // phone-alert badge (may be null until DOM ready)
+
+// Session control bar
+const selTeacher       = $('sel-teacher');
+const selSubject       = $('sel-subject');
+const btnSessionStart  = $('btn-session-start');
+const btnSessionEnd    = $('btn-session-end');
+
+let _sessionActive = false;
 
 /* ══════════════════════════════════════════════════════════════
    Chart.js — Class Focus Timeline
@@ -163,12 +171,6 @@ function applyMetrics(m) {
 
   /* Dominant emotion */
   elEmotion.textContent = m.emotion ?? '—';
-
-  /* Gaze status */
-  const gazeState = m.gaze_state ?? m.gaze ?? '—';
-  elGaze.textContent = gazeState;
-  elGaze.className   = 'live-value' +
-    (gazeState === 'Centered' ? ' gaze-centered' : ' gaze-distracted');
 
   /* Room boredom */
   const bPct = ((m.boredom ?? 0) * 100);
@@ -366,7 +368,6 @@ function renderReport(d) {
   const e = d.emotion ?? {};
   const b = d.boredom ?? {};
   const att = d.attendance ?? {};
-  const gazeKeys = Object.keys(d.gaze_distribution ?? {});
 
   /* Attendance rows */
   const attStudents = att.students ?? [];
@@ -382,10 +383,6 @@ function renderReport(d) {
          No students identified this session.
        </td></tr>`;
 
-  /* Gaze table rows */
-  const gazeRows = gazeKeys.map(k =>
-    `<p><strong>${escHtml(k)}</strong> — ${d.gaze_distribution[k]}%</p>`
-  ).join('');
 
   modalBody.innerHTML = `
     <div class="report-grid">
@@ -409,12 +406,6 @@ function renderReport(d) {
         <br>
         <p>Avg Boredom: <strong>${((b.mean ?? 0)*100).toFixed(1)}%</strong></p>
         <p>Peak Boredom: <strong>${((b.max ?? 0)*100).toFixed(1)}%</strong></p>
-      </div>
-
-      <!-- Gaze Block -->
-      <div class="report-block">
-        <h3>👁 Gaze Distribution</h3>
-        ${gazeRows || '<p style="color:#4a5280">No gaze data.</p>'}
       </div>
 
       <!-- Attendance Summary Block -->
@@ -441,3 +432,200 @@ function renderReport(d) {
     </div>
   `;
 }
+
+/* ══════════════════════════════════════════════════════════════
+   Session Control Bar — load teachers & subjects into dropdowns
+   ══════════════════════════════════════════════════════════════ */
+async function loadSessionDropdowns() {
+  try {
+    const [tRes, sRes] = await Promise.all([
+      fetch('/api/teachers'), fetch('/api/subjects')
+    ]);
+    const { teachers } = await tRes.json();
+    const { subjects  } = await sRes.json();
+
+    teachers.forEach(t => {
+      const opt = document.createElement('option');
+      opt.value = t.id; opt.textContent = t.name;
+      selTeacher.appendChild(opt);
+    });
+    subjects.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.id; opt.textContent = `${s.code} \u2014 ${s.name}`;
+      selSubject.appendChild(opt);
+    });
+  } catch (err) {
+    console.warn('[session] Failed to load dropdowns:', err);
+  }
+}
+loadSessionDropdowns();
+
+/* Start session */
+btnSessionStart.addEventListener('click', async () => {
+  const teacherId = selTeacher.value;
+  const subjectId = selSubject.value;
+  if (!teacherId || !subjectId) {
+    showToast('Select a teacher and subject first.', 'error'); return;
+  }
+  try {
+    const res  = await fetch('/api/session/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ teacher_id: +teacherId, subject_id: +subjectId }),
+    });
+    const data = await res.json();
+    if (data.status === 'ok') {
+      _sessionActive = true;
+      btnSessionStart.classList.add('hidden');
+      btnSessionEnd.classList.remove('hidden');
+      selTeacher.disabled = selSubject.disabled = true;
+      showToast(`Session started: ${data.teacher} \u00b7 ${data.subject}`, 'success');
+    } else {
+      showToast(data.msg || 'Failed to start session.', 'error');
+    }
+  } catch { showToast('Failed to start session.', 'error'); }
+});
+
+/* End session */
+btnSessionEnd.addEventListener('click', async () => {
+  if (!confirm('End the current session?')) return;
+  try {
+    const res  = await fetch('/api/session/end', { method: 'POST' });
+    const data = await res.json();
+    if (data.status === 'ok') {
+      _sessionActive = false;
+      btnSessionEnd.classList.add('hidden');
+      btnSessionStart.classList.remove('hidden');
+      selTeacher.disabled = selSubject.disabled = false;
+      showToast('Session ended and saved to database.', 'info');
+    } else {
+      showToast(data.msg || 'Failed to end session.', 'error');
+    }
+  } catch { showToast('Failed to end session.', 'error'); }
+});
+
+/* ══════════════════════════════════════════════════════════════
+   Past Sessions Modal
+   ══════════════════════════════════════════════════════════════ */
+const pastModal       = $('past-modal');
+const pastModalBody   = $('past-modal-body');
+const pastModalClose  = $('past-modal-close');
+const btnPastSessions = $('btn-past-sessions');
+
+btnPastSessions.addEventListener('click', () => {
+  dropMenu.classList.add('hidden');
+  openPastModal();
+});
+pastModalClose.addEventListener('click', () => {
+  pastModal.classList.add('hidden'); pastModal.hidden = true;
+});
+pastModal.addEventListener('click', e => {
+  if (e.target === pastModal) { pastModal.classList.add('hidden'); pastModal.hidden = true; }
+});
+
+async function openPastModal() {
+  pastModal.hidden = false;
+  pastModal.classList.remove('hidden');
+  pastModalBody.innerHTML = '<p class="modal-loading">Loading past sessions\u2026</p>';
+  try {
+    const res  = await fetch('/api/sessions');
+    const data = await res.json();
+    renderPastSessions(data.sessions ?? []);
+  } catch {
+    pastModalBody.innerHTML = '<p style="color:#ef4444">Failed to load sessions.</p>';
+  }
+}
+
+function renderPastSessions(sessions) {
+  if (!sessions.length) {
+    pastModalBody.innerHTML = '<p style="color:#4a5280;text-align:center;padding:24px">No sessions recorded yet.</p>';
+    return;
+  }
+  const rows = sessions.map(s => `
+    <tr class="past-session-row" data-id="${s.id}" style="cursor:pointer">
+      <td>${escHtml(s.teacher)}</td>
+      <td>${escHtml(s.subject)} <span style="color:#4a5280;font-size:0.7rem">${escHtml(s.subject_code)}</span></td>
+      <td style="font-family:monospace;font-size:0.72rem">${escHtml(s.started_at)}</td>
+      <td style="font-family:monospace;font-size:0.72rem">${s.ended_at ? escHtml(s.ended_at) : '<span style="color:#f59e0b">Ongoing</span>'}</td>
+      <td style="text-align:center"><span class="attendance-badge">${s.attendance_count} \ud83d\udc64</span></td>
+    </tr>`).join('');
+
+  pastModalBody.innerHTML = `
+    <p style="color:#4a5280;font-size:0.75rem;margin-bottom:10px">Click a row to view its full report.</p>
+    <table class="attendance-table">
+      <thead><tr>
+        <th>Teacher</th><th>Subject</th><th>Started</th><th>Ended</th><th>Attendance</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+
+  pastModalBody.querySelectorAll('.past-session-row').forEach(row => {
+    row.addEventListener('click', () => loadPastReport(+row.dataset.id));
+  });
+}
+
+async function loadPastReport(sessionId) {
+  pastModalBody.innerHTML = '<p class="modal-loading">Loading report\u2026</p>';
+  try {
+    const res  = await fetch(`/api/sessions/${sessionId}`);
+    const data = await res.json();
+    const s    = data.session;
+    const d    = data.report;
+
+    const f   = d.focus     ?? {};
+    const e   = d.emotion   ?? {};
+    const b   = d.boredom   ?? {};
+    const att = d.attendance ?? {};
+
+    const attStudents = att.students ?? [];
+    const attRows = attStudents.length
+      ? attStudents.map(st => `
+          <tr>
+            <td>${escHtml(st.name)}</td>
+            <td style="font-family:monospace;color:#8891c0">${escHtml(st.prn)}</td>
+            <td><span class="attendance-badge">\u2713 Present</span></td>
+            <td style="font-family:monospace;font-size:0.72rem;color:#4a5280">${escHtml(st.marked_at)}</td>
+          </tr>`).join('')
+      : `<tr><td colspan="4" style="text-align:center;color:#4a5280;padding:16px">No students identified.</td></tr>`;
+
+    pastModalBody.innerHTML = `
+      <button id="btn-back-sessions" style="background:transparent;border:1px solid var(--border-bright);color:var(--cyan);padding:4px 10px;border-radius:6px;cursor:pointer;font-size:0.75rem;margin-bottom:14px">\u2190 Back to Sessions</button>
+      <div style="color:var(--txt-muted);font-size:0.72rem;margin-bottom:14px">
+        <strong style="color:var(--txt-primary)">${escHtml(s.teacher)}</strong> \u00b7
+        ${escHtml(s.subject)} \u00b7 ${escHtml(s.started_at)}
+        ${s.duration_seconds ? ` \u00b7 ${Math.round(s.duration_seconds/60)} min` : ''}
+      </div>
+      ${d.error ? `<p style="color:#f59e0b">${escHtml(d.error)}</p>` : `
+      <div class="report-grid">
+        <div class="report-block">
+          <h3>\ud83d\udcca Focus Analysis</h3>
+          <p>Avg: <strong>${f.mean ?? '\u2014'}%</strong></p>
+          <p>Focused: <strong>${f.pct_focused ?? 0}%</strong> \u00b7 Distracted: <strong>${f.pct_distracted ?? 0}%</strong></p>
+          <p>Drowsy Alerts: <strong style="color:${(d.drowsiness_alerts??0)>0?'#ef4444':'#10b981'}">${d.drowsiness_alerts ?? 0}</strong></p>
+        </div>
+        <div class="report-block">
+          <h3>\ud83c\udfad Emotion &amp; Boredom</h3>
+          <p>Peak: <strong>${escHtml(e.peak ?? '\u2014')}</strong></p>
+          ${Object.entries(e.distribution ?? {}).map(([k,v]) => `<p>${escHtml(k)}: <strong>${v}%</strong></p>`).join('')}
+          <br><p>Avg Boredom: <strong>${((b.mean??0)*100).toFixed(1)}%</strong></p>
+        </div>
+      </div>
+      <div class="report-block" style="margin-top:0">
+        <h3>\ud83d\udccb Attendance (${att.total_present ?? 0} students)</h3>
+        <table class="attendance-table">
+          <thead><tr><th>Name</th><th>PRN</th><th>Status</th><th>Time</th></tr></thead>
+          <tbody>${attRows}</tbody>
+        </table>
+      </div>`}`;
+
+    $('btn-back-sessions').addEventListener('click', openPastModal);
+  } catch {
+    pastModalBody.innerHTML = '<p style="color:#ef4444">Failed to load report.</p>';
+  }
+}
+
+/* Admin Setup */
+$('btn-admin').addEventListener('click', () => {
+  dropMenu.classList.add('hidden');
+  window.open('/admin', '_blank');
+});

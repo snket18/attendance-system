@@ -2,9 +2,13 @@
 # Install with: python -m pip install -r requirements.txt
 
 flask>=3.0.0
+flask-sqlalchemy>=3.1.0
 numpy>=1.26.0
 mediapipe>=0.10.0
 
 # Face recognition uses the LBPH recognizer built into opencv-contrib-python.
 # NO dlib / cmake / C++ build tools required.
 opencv-contrib-python>=4.9.0
+
+# YOLOv8 phone detection (downloads yolov8n.pt on first use, ~6 MB)
+ultralytics>=8.0.0

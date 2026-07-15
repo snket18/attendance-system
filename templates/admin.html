@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Classroom AI — Admin Setup</title>
+  <meta name="description" content="Admin setup for teachers, subjects, and timetable in Smart Classroom AI." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <style>
+    body { overflow-y: auto; }
+
+    .admin-container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 28px 24px 60px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .admin-title {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .admin-title a {
+      color: var(--cyan);
+      text-decoration: none;
+      font-size: 0.85rem;
+    }
+    .admin-title a:hover { color: var(--indigo); }
+
+    .admin-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 700px) { .admin-grid { grid-template-columns: 1fr; } }
+
+    .admin-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-bd);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: relative;
+      overflow: hidden;
+    }
+    .admin-card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--indigo), var(--cyan), transparent);
+      opacity: 0.6;
+    }
+    .admin-card h2 {
+      font-family: var(--font-mono);
+      font-size: 0.70rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field-group label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--txt-secondary);
+    }
+    .field-group input, .field-group select {
+      background: var(--bg-base);
+      border: 1px solid var(--border-bright);
+      border-radius: 7px;
+      color: var(--txt-primary);
+      font-family: var(--font-sans);
+      font-size: 0.8rem;
+      padding: 8px 10px;
+      outline: none;
+      transition: border-color var(--transition);
+    }
+    .field-group input:focus, .field-group select:focus {
+      border-color: var(--cyan);
+    }
+
+    .btn-add {
+      background: var(--indigo);
+      border: none;
+      border-radius: 8px;
+      color: #fff;
+      font-family: var(--font-sans);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 9px 18px;
+      cursor: pointer;
+      transition: background var(--transition), transform 0.1s;
+      align-self: flex-start;
+    }
+    .btn-add:hover  { background: #818cf8; }
+    .btn-add:active { transform: scale(0.96); }
+
+    .list-box {
+      flex: 1;
+      overflow-y: auto;
+      max-height: 180px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      background: var(--bg-base);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 0.78rem;
+      color: var(--txt-secondary);
+      animation: slideIn 0.25s ease;
+    }
+    .list-item-name { flex: 1; color: var(--txt-primary); font-weight: 600; }
+    .list-item-meta { font-family: var(--font-mono); font-size: 0.66rem; color: var(--txt-muted); }
+    .btn-del {
+      background: transparent;
+      border: none;
+      color: var(--red);
+      cursor: pointer;
+      font-size: 0.8rem;
+      opacity: 0.6;
+      transition: opacity var(--transition);
+      padding: 2px 4px;
+    }
+    .btn-del:hover { opacity: 1; }
+    .empty-hint {
+      color: var(--txt-muted);
+      font-size: 0.75rem;
+      font-style: italic;
+      text-align: center;
+      padding: 14px 0;
+    }
+
+    /* Timetable spans full width */
+    .admin-card.full-width { grid-column: 1 / -1; }
+    .tt-row-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr 1fr 1fr 1fr;
+      gap: 10px;
+      align-items: end;
+    }
+    @media (max-width: 700px) { .tt-row-grid { grid-template-columns: 1fr 1fr; } }
+  </style>
+</head>
+<body>
+
+  <div class="admin-container">
+
+    <div class="admin-title">
+      <a href="/">← Dashboard</a>
+      <span>//</span>
+      <span>Admin Setup — Teachers · Subjects · Timetable</span>
+    </div>
+
+    <div class="admin-grid">
+
+      <!-- ── Teachers ─────────────────────────────────────────── -->
+      <div class="admin-card">
+        <h2>👤 Teachers</h2>
+
+        <div class="field-group">
+          <label for="t-name">Full Name</label>
+          <input id="t-name" type="text" placeholder="e.g. Dr. Priya Sharma" />
+        </div>
+        <div class="field-group">
+          <label for="t-email">Email (unique)</label>
+          <input id="t-email" type="email" placeholder="priya@college.edu" />
+        </div>
+        <div class="field-group">
+          <label for="t-dept">Department</label>
+          <input id="t-dept" type="text" placeholder="Computer Science" />
+        </div>
+        <button class="btn-add" onclick="addTeacher()">+ Add Teacher</button>
+
+        <div class="list-box" id="teacher-list">
+          <p class="empty-hint">No teachers yet.</p>
+        </div>
+      </div>
+
+      <!-- ── Subjects ─────────────────────────────────────────── -->
+      <div class="admin-card">
+        <h2>📚 Subjects</h2>
+
+        <div class="field-group">
+          <label for="s-name">Subject Name</label>
+          <input id="s-name" type="text" placeholder="e.g. Data Structures" />
+        </div>
+        <div class="field-group">
+          <label for="s-code">Subject Code (unique)</label>
+          <input id="s-code" type="text" placeholder="CS301" />
+        </div>
+        <button class="btn-add" onclick="addSubject()">+ Add Subject</button>
+
+        <div class="list-box" id="subject-list">
+          <p class="empty-hint">No subjects yet.</p>
+        </div>
+      </div>
+
+      <!-- ── Timetable ─────────────────────────────────────────── -->
+      <div class="admin-card full-width">
+        <h2>🗓 Timetable Slots</h2>
+
+        <div class="tt-row-grid">
+          <div class="field-group">
+            <label for="tt-teacher">Teacher</label>
+            <select id="tt-teacher"><option value="">— select —</option></select>
+          </div>
+          <div class="field-group">
+            <label for="tt-subject">Subject</label>
+            <select id="tt-subject"><option value="">— select —</option></select>
+          </div>
+          <div class="field-group">
+            <label for="tt-day">Day</label>
+            <select id="tt-day">
+              <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
+              <option>Thursday</option><option>Friday</option><option>Saturday</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="tt-start">Start</label>
+            <input id="tt-start" type="time" value="09:00" />
+          </div>
+          <div class="field-group">
+            <label for="tt-end">End</label>
+            <input id="tt-end" type="time" value="10:00" />
+          </div>
+          <div class="field-group">
+            <label for="tt-room">Room</label>
+            <input id="tt-room" type="text" placeholder="Lab 3" />
+          </div>
+        </div>
+        <button class="btn-add" onclick="addTimetable()">+ Add Slot</button>
+
+        <div class="list-box" id="timetable-list" style="max-height:220px">
+          <p class="empty-hint">No timetable slots yet.</p>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+  'use strict';
+  const $ = id => document.getElementById(id);
+
+  /* ── Toast ── */
+  const toastEl = $('toast');
+  let _tt;
+  function showToast(msg, type = 'info') {
+    toastEl.textContent = msg;
+    toastEl.className   = `show ${type}`;
+    clearTimeout(_tt);
+    _tt = setTimeout(() => toastEl.classList.remove('show'), 3500);
+  }
+
+  /* ── Load all data on boot ── */
+  async function loadAll() {
+    await Promise.all([loadTeachers(), loadSubjects(), loadTimetable()]);
+  }
+
+  /* ════════════════ TEACHERS ════════════════ */
+  async function loadTeachers() {
+    const res  = await fetch('/api/teachers');
+    const data = await res.json();
+    renderTeachers(data.teachers ?? []);
+    populateSelect('tt-teacher', data.teachers ?? [], t => ({ v: t.id, l: t.name }));
+  }
+
+  function renderTeachers(teachers) {
+    const box = $('teacher-list');
+    if (!teachers.length) {
+      box.innerHTML = '<p class="empty-hint">No teachers yet.</p>'; return;
+    }
+    box.innerHTML = teachers.map(t => `
+      <div class="list-item" id="t-item-${t.id}">
+        <span class="list-item-name">${esc(t.name)}</span>
+        <span class="list-item-meta">${esc(t.department || '—')}</span>
+        <span class="list-item-meta" style="font-size:0.62rem">${esc(t.email)}</span>
+        <button class="btn-del" onclick="deleteTeacher(${t.id})" title="Delete">✕</button>
+      </div>`).join('');
+  }
+
+  async function addTeacher() {
+    const name  = $('t-name').value.trim();
+    const email = $('t-email').value.trim();
+    const dept  = $('t-dept').value.trim();
+    if (!name || !email) { showToast('Name and email required.', 'error'); return; }
+    const res  = await fetch('/api/teachers', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name, email, department: dept }),
+    });
+    const data = await res.json();
+    if (data.status === 'ok') {
+      $('t-name').value = $('t-email').value = $('t-dept').value = '';
+      showToast(`Teacher "${data.teacher.name}" added.`, 'success');
+      loadAll();
+    } else { showToast(data.msg, 'error'); }
+  }
+
+  async function deleteTeacher(id) {
+    if (!confirm('Delete this teacher?')) return;
+    await fetch(`/api/teachers/${id}`, { method: 'DELETE' });
+    showToast('Teacher deleted.', 'info');
+    loadAll();
+  }
+
+  /* ════════════════ SUBJECTS ════════════════ */
+  async function loadSubjects() {
+    const res  = await fetch('/api/subjects');
+    const data = await res.json();
+    renderSubjects(data.subjects ?? []);
+    populateSelect('tt-subject', data.subjects ?? [], s => ({ v: s.id, l: `${s.code} — ${s.name}` }));
+  }
+
+  function renderSubjects(subjects) {
+    const box = $('subject-list');
+    if (!subjects.length) {
+      box.innerHTML = '<p class="empty-hint">No subjects yet.</p>'; return;
+    }
+    box.innerHTML = subjects.map(s => `
+      <div class="list-item" id="s-item-${s.id}">
+        <span class="list-item-name">${esc(s.name)}</span>
+        <span class="list-item-meta">${esc(s.code)}</span>
+        <button class="btn-del" onclick="deleteSubject(${s.id})" title="Delete">✕</button>
+      </div>`).join('');
+  }
+
+  async function addSubject() {
+    const name = $('s-name').value.trim();
+    const code = $('s-code').value.trim();
+    if (!name || !code) { showToast('Name and code required.', 'error'); return; }
+    const res  = await fetch('/api/subjects', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name, code }),
+    });
+    const data = await res.json();
+    if (data.status === 'ok') {
+      $('s-name').value = $('s-code').value = '';
+      showToast(`Subject "${data.subject.name}" added.`, 'success');
+      loadAll();
+    } else { showToast(data.msg, 'error'); }
+  }
+
+  async function deleteSubject(id) {
+    if (!confirm('Delete this subject?')) return;
+    await fetch(`/api/subjects/${id}`, { method: 'DELETE' });
+    showToast('Subject deleted.', 'info');
+    loadAll();
+  }
+
+  /* ════════════════ TIMETABLE ════════════════ */
+  async function loadTimetable() {
+    const res  = await fetch('/api/timetable');
+    const data = await res.json();
+    renderTimetable(data.timetable ?? []);
+  }
+
+  function renderTimetable(slots) {
+    const box = $('timetable-list');
+    if (!slots.length) {
+      box.innerHTML = '<p class="empty-hint">No timetable slots yet.</p>'; return;
+    }
+    box.innerHTML = slots.map(sl => `
+      <div class="list-item" id="tt-item-${sl.id}">
+        <span class="list-item-name">${esc(sl.teacher)}</span>
+        <span class="list-item-meta">${esc(sl.subject)} (${esc(sl.subject_code)})</span>
+        <span class="list-item-meta">${esc(sl.day_of_week)} ${esc(sl.start_time)}–${esc(sl.end_time)}</span>
+        <span class="list-item-meta">${esc(sl.room || '—')}</span>
+        <button class="btn-del" onclick="deleteTimetable(${sl.id})" title="Delete">✕</button>
+      </div>`).join('');
+  }
+
+  async function addTimetable() {
+    const teacherId = $('tt-teacher').value;
+    const subjectId = $('tt-subject').value;
+    const day       = $('tt-day').value;
+    const startTime = $('tt-start').value;
+    const endTime   = $('tt-end').value;
+    const room      = $('tt-room').value.trim();
+    if (!teacherId || !subjectId) { showToast('Select teacher and subject.', 'error'); return; }
+    const res  = await fetch('/api/timetable', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        teacher_id: +teacherId, subject_id: +subjectId,
+        day_of_week: day, start_time: startTime,
+        end_time: endTime, room,
+      }),
+    });
+    const data = await res.json();
+    if (data.status === 'ok') {
+      showToast('Timetable slot added.', 'success');
+      loadTimetable();
+    } else { showToast(data.msg, 'error'); }
+  }
+
+  async function deleteTimetable(id) {
+    if (!confirm('Delete this slot?')) return;
+    await fetch(`/api/timetable/${id}`, { method: 'DELETE' });
+    showToast('Slot deleted.', 'info');
+    loadTimetable();
+  }
+
+  /* ── Helpers ── */
+  function populateSelect(id, items, mapper) {
+    const sel = $(id);
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">— select —</option>';
+    items.forEach(item => {
+      const { v, l } = mapper(item);
+      const opt = document.createElement('option');
+      opt.value = v; opt.textContent = l;
+      if (String(v) === cur) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;')
+      .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  loadAll();
+  </script>
+</body>
+</html>

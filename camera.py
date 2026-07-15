@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import csv
 import cv2
 import json
@@ -28,6 +29,19 @@ from mediapipe.tasks.python.vision import (FaceLandmarker,
 _MODEL_PATH   = os.path.join(os.path.dirname(__file__), "face_landmarker.task")
 _PROFILES_DIR = os.path.join(os.path.dirname(__file__), "static", "profiles")
 
+def _load_student_info():
+    path = os.path.join(_PROFILES_DIR, "student_info.json")
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+def _save_student_info(data):
+    path = os.path.join(_PROFILES_DIR, "student_info.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
 # ---------------------------------------------------------------------------
 # Phone detection constants  (YOLOv8-nano, COCO class 67 = cell phone)
 # ---------------------------------------------------------------------------
@@ -44,7 +58,7 @@ _PHONE_FOCUS_PENALTY    = 30.0    # extra focus-score penalty per frame, phone-d
 #   Correct match under normal noise:  0 – 139  ← accept these
 #   Wrong cross-person match:          157+      ← reject these
 # 140 sits cleanly between the two populations.
-_LBPH_THRESHOLD = 140.0
+_LBPH_THRESHOLD = 170.0
 
 # Run LBPH recognition only every N frames to keep the video smooth.
 # In between, the previously cached name/PRN is returned instantly.
@@ -88,96 +102,86 @@ def _augment_face(crop: np.ndarray) -> list:
 
 
 def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecognizer", bool]:
-    """Scan *_PROFILES_DIR* for Name_PRN images, train an LBPH recognizer.
-
-    File naming convention:  ``vivek_1251130166.jpg``
-    Supports .jpg / .jpeg / .png
-
-    Pipeline per reference image:
-      BGR → Gray → Haar face-detect → 200×200 crop → CLAHE equalize
-      → 7× augmented variants → all fed into LBPH training.
-
-    Returns:
-        names      -- list of display names (title-cased)
-        prns       -- list of PRN strings (parallel to names)
-        recognizer -- trained cv2.face.LBPHFaceRecognizer (or untrained)
-        trained    -- True if at least one face was enrolled
-    """
     names:  list[str] = []
     prns:   list[str] = []
-    faces:  list      = []    # grayscale 200×200 crops (augmented)
-    labels: list[int] = []    # label per crop
+    faces:  list      = []
+    labels: list[int] = []
+    identity_map = {}
 
     os.makedirs(_PROFILES_DIR, exist_ok=True)
     supported = {".jpg", ".jpeg", ".png"}
 
     for fname in sorted(os.listdir(_PROFILES_DIR)):
+        if fname == "student_info.json": continue
         ext = os.path.splitext(fname)[1].lower()
         if ext not in supported:
             continue
 
-        stem  = os.path.splitext(fname)[0]         # e.g. "vivek_1251130166"
-        parts = stem.rsplit("_", 1)                # split on LAST underscore only
-        if len(parts) != 2:
+        stem  = os.path.splitext(fname)[0]
+        parts = stem.split("_")
+        
+        if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
+            name = "_".join(parts[:-2]).strip()
+            prn  = parts[-2].strip()
+        elif len(parts) >= 2:
+            name = "_".join(parts[:-1]).strip()
+            prn  = parts[-1].strip()
+        else:
             print(f"[enroll] Skipping '{fname}' – expected Name_PRN format.")
             continue
-        name, prn = parts[0].strip(), parts[1].strip()
 
         img_path = os.path.join(_PROFILES_DIR, fname)
-        bgr      = cv2.imread(img_path)
-        if bgr is None:
+        img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+        if img is None:
             print(f"[enroll] Cannot read '{fname}' – skipping.")
             continue
 
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-        # ── Detect the primary face in the reference photo ────────────────
-        detected = _face_cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
-
-        if len(detected) == 0:
-            print(f"[enroll] No Haar face in '{fname}'; using full-image crop.")
-            face_crop = cv2.resize(gray, (200, 200))
+        ih, iw = img.shape[:2]
+        scale = 1.0
+        if iw > 800:
+            scale = 800.0 / iw
+            small_img = cv2.resize(img, (int(iw * scale), int(ih * scale)))
         else:
-            # Sort by area descending → take the largest face in the photo
-            detected = sorted(detected, key=lambda r: r[2]*r[3], reverse=True)
-            x, y, w, h = detected[0]
-            face_crop  = cv2.resize(gray[y:y+h, x:x+w], (200, 200))
+            small_img = img
 
-        # ── CLAHE equalise (same transform applied at predict time) ───────
+        detected = _face_cascade.detectMultiScale(small_img, 1.05, 3, minSize=(30, 30))
+        if len(detected) > 0:
+            x, y, w, h = detected[0]
+            x, y, w, h = int(x / scale), int(y / scale), int(w / scale), int(h / scale)
+            face_crop = img[y:y+h, x:x+w]
+        else:
+            print(f"[enroll] No Haar face in '{fname}'; using full-image crop.")
+            face_crop = img
+
+        face_crop = cv2.resize(face_crop, (200, 200))
+        if face_crop.ndim == 3:
+            face_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
         face_crop = _CLAHE.apply(face_crop)
 
-        # ── Augment → 7 training samples per reference photo ─────────────
-        label    = len(names)            # unique integer for this student
+        key = (name.lower(), prn)
+        if key not in identity_map:
+            label = len(names)
+            identity_map[key] = label
+            names.append(name.title().replace('-', ' '))
+            prns.append(prn)
+        else:
+            label = identity_map[key]
+
         variants = _augment_face(face_crop)
         faces.extend(variants)
         labels.extend([label] * len(variants))
 
-        names.append(name.title())       # "vivek" → "Vivek"
-        prns.append(prn)
-        print(f"[enroll] {name.title()} (PRN {prn}) – label {label}, "
-              f"{len(variants)} training samples")
+        print(f"[enroll] {name.title().replace('-', ' ')} (PRN {prn}) – label {label}, {len(variants)} samples from '{fname}'")
 
-    # ── Train LBPH ────────────────────────────────────────────────────
-    # radius=2, neighbors=16 give a richer histogram than the default (1,8)
-    # and are less sensitive to small lighting / pose differences.
-    recognizer = cv2.face.LBPHFaceRecognizer_create(
-        radius=2, neighbors=16, grid_x=8, grid_y=8)
-
+    recognizer = cv2.face.LBPHFaceRecognizer_create(radius=2, neighbors=16, grid_x=8, grid_y=8)
     trained = len(faces) > 0
     if trained:
         recognizer.train(faces, np.array(labels, dtype=np.int32))
-        print(f"[enroll] LBPH trained: {len(names)} student(s), "
-              f"{len(faces)} total samples.")
+        print(f"[enroll] LBPH trained: {len(names)} student(s), {len(faces)} total samples.")
     else:
         print("[enroll] WARNING: No profiles found – recognition disabled.")
 
     return names, prns, recognizer, trained
-
-
-# ---------------------------------------------------------------------------
-# Phone detection helper functions
-# ---------------------------------------------------------------------------
 
 def _init_phone_detector():
     """Load YOLOv8-nano for phone detection.
@@ -520,96 +524,152 @@ class BoredomTracker:
 
 
 # ---------------------------------------------------------------------------
+# Database path (shared with app.py — both use the same file)
+# ---------------------------------------------------------------------------
+_DB_PATH  = os.path.join(os.path.dirname(__file__), "classroom.db")
+_DB_LOCK  = threading.Lock()   # serialises background-thread writes
+
+
+def _db_conn():
+    """Open a short-lived sqlite3 connection with WAL mode enabled.
+
+    WAL (Write-Ahead Logging) lets Flask routes read the DB while the
+    background capture thread is writing without blocking each other.
+    """
+    conn = __import__("sqlite3").connect(_DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+# ---------------------------------------------------------------------------
 # Data Logger
 # ---------------------------------------------------------------------------
-
-# Columns written to the master attendance CSV on disk.
-_ATTENDANCE_FIELDS = ["name", "prn", "marked_at"]
-
-# Permanent accumulating file – one row per student per session, never
-# overwritten.  All DataLogger instances share the same path and lock so
-# that concurrent flask threads can never corrupt the file.
-_MASTER_ATTENDANCE_PATH = os.path.join("logs", "master_attendance.csv")
-_MASTER_LOCK = threading.Lock()   # process-wide lock for the master CSV
-
-
-def _ensure_master_csv() -> None:
-    """Create logs/ directory and write the CSV header if the file is new."""
-    os.makedirs("logs", exist_ok=True)
-    if not os.path.exists(_MASTER_ATTENDANCE_PATH):
-        with open(_MASTER_ATTENDANCE_PATH, "w", newline="", encoding="utf-8") as fh:
-            csv.DictWriter(fh, fieldnames=_ATTENDANCE_FIELDS).writeheader()
-        print(f"[attendance] Master CSV created: {_MASTER_ATTENDANCE_PATH}")
-
-
 class DataLogger:
+    """Logs classroom metrics and attendance to SQLite + keeps an in-memory
+    rolling buffer for the live focus chart.
+
+    Parameters
+    ----------
+    session_log_id : int | None
+        The active SessionLog PK.  When set, every mark_present() and log()
+        call is persisted to the DB.  When None (no session started yet),
+        data is stored only in memory.
+    """
+
     FIELDS = ["timestamp", "ear", "yaw", "pitch", "roll",
-              "gaze", "focus_score", "status", "emotion", "boredom"]
+              "focus_score", "status", "emotion", "boredom"]
 
-    def __init__(self):
+    def __init__(self, session_log_id: int | None = None):
         self.records: list[dict] = []
-        # Attendance roster: keyed by PRN, value is the full attendance entry.
-        # Using a dict (not a set) so duplicate marks are silently ignored.
+        # Attendance roster: keyed by PRN so duplicate marks are silently ignored.
         self._attendance: dict[str, dict] = {}
+        self._session_log_id: int | None  = session_log_id
 
-        # Guarantee the master CSV exists with a header before any writes.
-        _ensure_master_csv()
+    # ------------------------------------------------------------------
+    # Session binding
+    # ------------------------------------------------------------------
+    def bind_session(self, session_log_id: int) -> None:
+        """Attach this logger to an active SessionLog row in the DB."""
+        self._session_log_id = session_log_id
+        print(f"[db] DataLogger bound to session_log_id={session_log_id}")
 
-    def mark_present(self, name: str, prn: str) -> None:
-        """Record a student as present and instantly persist to disk.
+    def unbind_session(self) -> None:
+        """Detach from the current session (called on session end)."""
+        self._session_log_id = None
+        print("[db] DataLogger unbound from session.")
 
-        The in-memory roster is updated first.  If this PRN has not been seen
-        before, the entry is also appended to the master attendance CSV under
-        a process-wide lock so concurrent face-recognition threads cannot
-        interleave writes and corrupt the file.
+    # ------------------------------------------------------------------
+    # Attendance
+    # ------------------------------------------------------------------
+    def mark_present(self, name: str, prn: str, roll_no: str = "") -> None:
+        """Mark a student present in memory and persist to SQLite."""
+        if prn in self._attendance:
+            return   # already marked this session
 
-        Safe to call repeatedly – only the *first* confirmation is stored
-        in memory or on disk.
-        """
-        if prn not in self._attendance:
-            entry = {
-                "name":      name,
-                "prn":       prn,
-                "marked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            # ── 1. Update in-memory roster ────────────────────────────────
-            self._attendance[prn] = entry
+        marked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = {"name": name, "prn": prn, "marked_at": marked_at}
+        self._attendance[prn] = entry
 
-            # ── 2. Instantly append to disk (thread-safe) ─────────────────
-            with _MASTER_LOCK:
-                with open(_MASTER_ATTENDANCE_PATH, "a",
-                          newline="", encoding="utf-8") as fh:
-                    csv.DictWriter(fh, fieldnames=_ATTENDANCE_FIELDS).writerow(entry)
-            print(f"[attendance] Persisted to disk: {name} (PRN {prn}) "
-                  f"@ {entry['marked_at']}")
+        if self._session_log_id is not None:
+            with _DB_LOCK:
+                try:
+                    conn = _db_conn()
+                    conn.execute(
+                        """INSERT INTO attendance_records
+                           (session_log_id, student_name, student_prn,
+                            student_roll_no, marked_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (self._session_log_id, name, prn, roll_no, marked_at),
+                    )
+                    conn.commit()
+                    conn.close()
+                    print(f"[db] Attendance saved: {name} (PRN {prn})")
+                except Exception as exc:
+                    print(f"[db] Attendance write error: {exc}")
+        else:
+            print(f"[attendance] In-memory only (no session): {name} (PRN {prn})")
 
     @property
     def attendance_roster(self) -> list[dict]:
-        """Return the current attendance list sorted by name."""
+        """Return the current in-memory attendance list sorted by name."""
         return sorted(self._attendance.values(), key=lambda r: r["name"])
 
+    # ------------------------------------------------------------------
+    # Metrics
+    # ------------------------------------------------------------------
     def log(self, ear, yaw, pitch, roll, gaze,
-            focus_score, status, emotion, boredom) -> None:
-        self.records.append({
-            "timestamp"  : datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            "ear"        : round(ear, 4),
-            "yaw"        : round(yaw, 2),
-            "pitch"      : round(pitch, 2),
-            "roll"       : round(roll, 2),
+            focus_score, status, emotion, boredom,
+            face_count: int = 0) -> None:
+        """Append a classroom-aggregate snapshot to memory and to SQLite."""
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        record = {
+            "timestamp"  : ts,
+            "ear"        : round(ear,         4),
+            "yaw"        : round(yaw,         2),
+            "pitch"      : round(pitch,        2),
+            "roll"       : round(roll,         2),
             "gaze"       : gaze,
-            "focus_score": round(focus_score, 2),
+            "focus_score": round(focus_score,  2),
             "status"     : status,
             "emotion"    : emotion,
-            "boredom"    : round(boredom, 3),
-        })
+            "boredom"    : round(boredom,      3),
+        }
+        self.records.append(record)
 
+        if self._session_log_id is not None:
+            with _DB_LOCK:
+                try:
+                    conn = _db_conn()
+                    conn.execute(
+                        """INSERT INTO metrics_logs
+                           (session_log_id, timestamp, ear, yaw, pitch, roll,
+                            focus_score, status, emotion, boredom, face_count)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (self._session_log_id, ts,
+                         record["ear"], record["yaw"], record["pitch"],
+                         record["roll"], record["focus_score"],
+                         record["status"], record["emotion"],
+                         record["boredom"], face_count),
+                    )
+                    conn.commit()
+                    conn.close()
+                except Exception as exc:
+                    print(f"[db] Metrics write error: {exc}")
+
+    # ------------------------------------------------------------------
+    # Export / Report  (read from in-memory records for speed)
+    # ------------------------------------------------------------------
     def export_csv(self, path: str | None = None) -> str:
         if path is None:
             os.makedirs("logs", exist_ok=True)
             path = os.path.join("logs", f"session_{datetime.now():%Y%m%d_%H%M%S}.csv")
+        import csv as _csv
         with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=self.FIELDS)
-            w.writeheader(); w.writerows(self.records)
+            w = _csv.DictWriter(f, fieldnames=self.FIELDS)
+            w.writeheader()
+            w.writerows({k: v for k, v in r.items() if k in self.FIELDS}
+                        for r in self.records)
         return path
 
     def generate_report(self) -> dict:
@@ -619,7 +679,6 @@ class DataLogger:
         n     = len(self.records)
         fs    = [r["focus_score"] for r in self.records]
         emos  = [r["emotion"]     for r in self.records]
-        gazes = [r["gaze"]        for r in self.records]
         ears  = [r["ear"]         for r in self.records]
         bored = [r["boredom"]     for r in self.records]
         stats = [r["status"]      for r in self.records]
@@ -633,11 +692,11 @@ class DataLogger:
             else:
                 run = 0
 
-        emo_cnt  = Counter(emos)
-        gaze_cnt = Counter(gazes)
+        emo_cnt = Counter(emos)
 
         return {
             "generated_at"         : datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "session_log_id"       : self._session_log_id,
             "session_duration_sec" : round(n * 0.5),
             "total_records"        : n,
             "focus": {
@@ -648,17 +707,15 @@ class DataLogger:
                 "pct_focused"   : round(stats.count("Focused")    / n * 100, 1),
                 "pct_distracted": round(stats.count("Distracted") / n * 100, 1),
             },
-            "drowsiness_alerts" : drowsy_alerts,
-            "gaze_distribution" : {k: round(v/n*100, 1) for k, v in gaze_cnt.items()},
+            "drowsiness_alerts": drowsy_alerts,
             "emotion": {
                 "peak"        : emo_cnt.most_common(1)[0][0],
-                "distribution": {k: round(v/n*100, 1) for k, v in emo_cnt.items()},
+                "distribution": {k: round(v / n * 100, 1) for k, v in emo_cnt.items()},
             },
             "boredom": {
                 "mean": round(sum(bored) / n, 3),
                 "max" : round(max(bored), 3),
             },
-            # ── Attendance Roster ─────────────────────────────────────────
             "attendance": {
                 "total_present": len(self._attendance),
                 "students":      self.attendance_roster,
@@ -674,14 +731,10 @@ class DataLogger:
         return path
 
     def clear(self) -> None:
-        """Reset the in-memory session state.
-
-        NOTE: The on-disk master_attendance.csv is intentionally NOT cleared
-        here.  It is a permanent, accumulating record across all sessions and
-        should only be managed manually by the administrator.
-        """
+        """Reset in-memory state.  DB rows are permanent and untouched."""
         self.records.clear()
         self._attendance.clear()
+        self._session_log_id = None
 
 
 # ===========================================================================
@@ -821,6 +874,7 @@ class VideoCamera:
         # and stores the finished JPEG in _latest_jpg.  The Flask /video_feed
         # route reads _latest_jpg under a lock – never blocking on ML work.
         self._latest_jpg: bytes | None = None
+        self._latest_clean_frame = None
         self._frame_lock  = threading.Lock()
         self._capture_thread = threading.Thread(
             target=self._capture_loop, daemon=True, name="CaptureThread")
@@ -1098,6 +1152,9 @@ class VideoCamera:
         # Mirror so the feed feels natural (external cameras are not mirrored)
         frame  = cv2.flip(frame, 1)
         fh, fw = frame.shape[:2]          # high-res dimensions (e.g. 1920×1080)
+        
+        with self._frame_lock:
+            self._latest_clean_frame = frame.copy()
 
         now = time.time()
         fps = 1.0 / max(now - self._prev_t, 1e-9)
@@ -1265,7 +1322,7 @@ class VideoCamera:
                 self.logger.log(
                     avg_ear, avg_yaw, avg_pitch, avg_roll,
                     gaze_vote, avg_focus, status_vote,
-                    emotion_vote, avg_boredom)
+                    emotion_vote, avg_boredom, face_count=n)
                 self._log_ctr = 0
 
         else:
@@ -1301,6 +1358,25 @@ class VideoCamera:
 
     def export_report(self) -> str:
         return self.logger.export_report_json()
+
+
+    def retrain(self) -> dict:
+        (self._known_names,
+         self._known_prns,
+         self._recognizer,
+         self._recog_ready) = _load_known_faces()
+        return {"students": len(self._known_names)}
+
+    def capture_enrollment_frame(self) -> str | None:
+        with self._frame_lock:
+            clean_frame = self._latest_clean_frame
+        
+        if clean_frame is None:
+            return None
+        
+        import base64
+        _, jpg = cv2.imencode(".jpg", clean_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return base64.b64encode(jpg.tobytes()).decode("ascii")
 
     def release(self) -> None:
         self.cap.release()

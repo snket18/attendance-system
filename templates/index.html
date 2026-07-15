@@ -39,12 +39,24 @@
         <span class="badge-icon">⏱</span>
         <span id="session-clock">00:00:00</span>
       </div>
+
+      <!-- ── Session control bar ──────────────────────────────── -->
+      <div id="session-bar">
+        <select id="sel-teacher" title="Select Teacher"><option value="">Teacher…</option></select>
+        <select id="sel-subject" title="Select Subject"><option value="">Subject…</option></select>
+        <button id="btn-session-start" class="btn-session start" title="Start Session">▶ Start</button>
+        <button id="btn-session-end"   class="btn-session end hidden" title="End Session">🔴 End</button>
+      </div>
+
       <div class="gear-menu">
         <button id="btn-gear" aria-label="Settings">⚙️</button>
         <div id="dropdown-menu" class="dropdown-content hidden">
+          <a href="/enroll" style="text-decoration:none"><button id="btn-enroll-nav">➕ Enroll Student</button></a>
           <button id="btn-report">📋 Session Report</button>
+          <button id="btn-past-sessions">📂 Past Sessions</button>
           <button id="btn-export">⬇ Export CSV</button>
           <button id="btn-export-r">⬇ Export JSON</button>
+          <button id="btn-admin">⚙ Admin Setup</button>
           <hr>
           <button id="btn-reset" class="danger">↺ Reset Session</button>
         </div>
@@ -114,15 +126,7 @@
         </div>
       </div>
 
-      <!-- Card 3: Gaze Compliance -->
-      <div class="bento-card small-card" id="card-gaze">
-        <div class="card-header">GAZE STATUS</div>
-        <div class="card-value-wrap">
-          <span class="live-value" id="val-gaze">—</span>
-        </div>
-      </div>
-
-      <!-- Card 4: Room Boredom -->
+      <!-- Card 3: Room Boredom -->
       <div class="bento-card small-card" id="card-boredom">
         <div class="card-header">ROOM BOREDOM</div>
         <div class="card-value-wrap" style="flex-direction:column;align-items:stretch;justify-content:center;gap:8px;width:100%">
@@ -146,6 +150,19 @@
       </div>
       <div id="modal-body" class="modal-body">
         <p class="modal-loading">Loading report…</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Past Sessions Modal ──────────────────────────────── -->
+  <div id="past-modal" class="modal-backdrop hidden" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-label="Past Sessions">
+      <div class="modal-header">
+        <span>📂 Past Sessions</span>
+        <button id="past-modal-close" class="btn btn-ghost">✕</button>
+      </div>
+      <div id="past-modal-body" class="modal-body">
+        <p class="modal-loading">Loading…</p>
       </div>
     </div>
   </div>

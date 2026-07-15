@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Classroom AI — Student Enrollment</title>
+  <meta name="description" content="Enroll new students for face recognition in the Smart Classroom AI system." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <style>
+    /* ── Enrollment-specific styles ─────────────────────────── */
+    body {
+      overflow-y: auto;
+    }
+
+    .enroll-container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 28px 24px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .enroll-title {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .enroll-title .back-link {
+      color: var(--cyan);
+      text-decoration: none;
+      font-size: 0.85rem;
+      transition: color var(--transition);
+    }
+    .enroll-title .back-link:hover {
+      color: var(--indigo);
+    }
+
+    /* ── Two-column layout ─────────────────────────────────── */
+    .enroll-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 760px) {
+      .enroll-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* ── Form card ─────────────────────────────────────────── */
+    .form-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-bd);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      position: relative;
+      overflow: hidden;
+    }
+    .form-card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--indigo), var(--cyan), transparent);
+      opacity: 0.6;
+    }
+    .form-card h2 {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .form-group label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--txt-secondary);
+      letter-spacing: 0.04em;
+    }
+    .form-group input {
+      background: var(--bg-base);
+      border: 1px solid var(--border-bright);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-family: var(--font-sans);
+      font-size: 0.85rem;
+      color: var(--txt-primary);
+      outline: none;
+      transition: border-color var(--transition), box-shadow var(--transition);
+    }
+    .form-group input:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px var(--cyan-dim);
+    }
+    .form-group input::placeholder {
+      color: var(--txt-muted);
+    }
+
+    .form-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+
+    /* ── Webcam area ───────────────────────────────────────── */
+    .webcam-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-bd);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: relative;
+      overflow: hidden;
+    }
+    .webcam-card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--cyan), var(--indigo), transparent);
+      opacity: 0.6;
+    }
+    .webcam-card h2 {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    #webcam-preview {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: 10px;
+      background: #000;
+      object-fit: cover;
+      border: 1px solid var(--border);
+    }
+
+    .webcam-actions {
+      display: flex;
+      gap: 10px;
+    }
+
+    /* ── Buttons ───────────────────────────────────────────── */
+    .btn-primary {
+      background: linear-gradient(135deg, var(--indigo), var(--cyan));
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-family: var(--font-sans);
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform var(--transition), box-shadow var(--transition), opacity var(--transition);
+      letter-spacing: 0.04em;
+    }
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(99, 102, 241, 0.35);
+    }
+    .btn-primary:active {
+      transform: scale(0.97);
+    }
+    .btn-primary:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      transform: none;
+      box-shadow: none;
+    }
+
+    .btn-secondary {
+      background: var(--bg-base);
+      color: var(--txt-primary);
+      border: 1px solid var(--border-bright);
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-family: var(--font-sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background var(--transition), border-color var(--transition);
+    }
+    .btn-secondary:hover {
+      background: var(--bg-card-h);
+      border-color: var(--cyan);
+    }
+
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.1);
+      color: var(--red);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-family: var(--font-sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background var(--transition);
+    }
+    .btn-danger:hover {
+      background: rgba(239, 68, 68, 0.2);
+    }
+
+    .btn-enroll {
+      width: 100%;
+      padding: 14px 24px;
+      font-size: 0.9rem;
+      position: relative;
+      overflow: hidden;
+    }
+    .btn-enroll::after {
+      content: '';
+      position: absolute;
+      top: 0; left: -100%; width: 100%; height: 100%;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.15), transparent);
+      transition: left 0.5s ease;
+    }
+    .btn-enroll:hover::after {
+      left: 100%;
+    }
+
+    /* ── Captured photos grid ──────────────────────────────── */
+    .captures-section {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-bd);
+      padding: 24px;
+      position: relative;
+      overflow: hidden;
+    }
+    .captures-section::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--green), var(--cyan), transparent);
+      opacity: 0.6;
+    }
+    .captures-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .captures-header h2 {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    .capture-count {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--cyan);
+      font-weight: 700;
+    }
+
+    .captures-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      gap: 10px;
+    }
+
+    .capture-item {
+      position: relative;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      aspect-ratio: 1;
+      animation: fadeInScale 0.3s ease;
+    }
+    @keyframes fadeInScale {
+      from { opacity: 0; transform: scale(0.85); }
+      to   { opacity: 1; transform: scale(1); }
+    }
+    .capture-item img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .capture-item .remove-btn {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: rgba(239, 68, 68, 0.9);
+      color: #fff;
+      border: none;
+      font-size: 0.7rem;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: opacity 0.2s;
+    }
+    .capture-item:hover .remove-btn {
+      opacity: 1;
+    }
+
+    .captures-empty {
+      color: var(--txt-muted);
+      font-size: 0.82rem;
+      font-style: italic;
+      text-align: center;
+      padding: 24px;
+    }
+
+    /* ── Status / toast ────────────────────────────────────── */
+    .enroll-status {
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      animation: slideIn 0.3s ease;
+    }
+    .enroll-status.success {
+      display: flex;
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      color: var(--green);
+    }
+    .enroll-status.error {
+      display: flex;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      color: var(--red);
+    }
+
+    /* ── Enrolled students list ────────────────────────────── */
+    .enrolled-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-bd);
+      padding: 24px;
+      position: relative;
+      overflow: hidden;
+    }
+    .enrolled-card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--green), var(--indigo), transparent);
+      opacity: 0.6;
+    }
+    .enrolled-card h2 {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--txt-muted);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+    .enrolled-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+    .enrolled-item {
+      display: grid;
+      grid-template-columns: 1fr 80px 60px 120px;
+      gap: 10px;
+      align-items: center;
+      padding: 8px 12px;
+      background: rgba(99, 102, 241, 0.05);
+      border: 1px solid rgba(99, 102, 241, 0.12);
+      border-radius: 8px;
+      font-size: 0.78rem;
+    }
+    .enrolled-item .ei-name {
+      font-weight: 700;
+      color: var(--txt-primary);
+    }
+    .enrolled-item .ei-field {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--txt-muted);
+    }
+    .enrolled-empty {
+      color: var(--txt-muted);
+      font-size: 0.82rem;
+      font-style: italic;
+      text-align: center;
+      padding: 16px;
+    }
+
+    /* ── Spinner ───────────────────────────────────────────── */
+    .spinner {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255,255,255,0.3);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      margin-right: 6px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ── Header ─────────────────────────────────────────────── -->
+  <header id="app-header">
+    <div class="header-left">
+      <h1>SMART CLASSROOM AI <span class="header-divider">//</span> STUDENT ENROLLMENT</h1>
+    </div>
+    <div class="header-right">
+      <a href="/" class="btn-secondary" style="text-decoration:none;padding:6px 14px;font-size:0.75rem;">← Back to Dashboard</a>
+    </div>
+  </header>
+
+  <!-- ── Main Content ───────────────────────────────────────── -->
+  <div class="enroll-container">
+
+    <!-- Status message -->
+    <div id="enroll-status" class="enroll-status"></div>
+
+    <div class="enroll-grid">
+
+      <!-- Left: Student Details Form -->
+      <div class="form-card">
+        <h2>📋 Student Details</h2>
+
+        <div class="form-group">
+          <label for="inp-name">Full Name *</label>
+          <input type="text" id="inp-name" placeholder="e.g. Vivek Sharma" autocomplete="off" />
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="inp-roll">Roll Number</label>
+            <input type="text" id="inp-roll" placeholder="e.g. 42" autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label for="inp-div">Division</label>
+            <input type="text" id="inp-div" placeholder="e.g. A" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="inp-prn">PRN (Permanent Registration No.) *</label>
+          <input type="text" id="inp-prn" placeholder="e.g. 1251130166" autocomplete="off" />
+        </div>
+
+        <button id="btn-enroll" class="btn-primary btn-enroll" disabled>
+          ✅ Save & Enroll Student
+        </button>
+      </div>
+
+      <!-- Right: Webcam + Capture -->
+      <div class="webcam-card">
+        <h2>📸 Capture Face Photos</h2>
+        <img id="webcam-preview" src="/video_feed" alt="Webcam preview" draggable="false" />
+        <div class="webcam-actions">
+          <button id="btn-capture" class="btn-primary" style="flex:1">📷 Capture Photo</button>
+          <button id="btn-clear" class="btn-danger">🗑 Clear All</button>
+        </div>
+        <p style="font-size:0.72rem;color:var(--txt-muted);line-height:1.5;">
+          Capture <strong>multiple photos</strong> (3–10 recommended) with different angles and expressions for best recognition accuracy.
+        </p>
+      </div>
+
+    </div>
+
+    <!-- Captured Photos Grid -->
+    <div class="captures-section">
+      <div class="captures-header">
+        <h2>🖼 Captured Photos</h2>
+        <span id="capture-count" class="capture-count">0 / 10</span>
+      </div>
+      <div id="captures-grid" class="captures-grid">
+        <div id="captures-empty" class="captures-empty">
+          No photos captured yet. Use the camera above to take face photos.
+        </div>
+      </div>
+    </div>
+
+    <!-- Enrolled Students List -->
+    <div class="enrolled-card">
+      <h2>👥 Currently Enrolled Students</h2>
+      <div id="enrolled-list" class="enrolled-list">
+        <div class="enrolled-empty">Loading…</div>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    'use strict';
+
+    /* ── DOM refs ───────────────────────────────────────────── */
+    const inpName    = document.getElementById('inp-name');
+    const inpRoll    = document.getElementById('inp-roll');
+    const inpDiv     = document.getElementById('inp-div');
+    const inpPrn     = document.getElementById('inp-prn');
+    const btnCapture = document.getElementById('btn-capture');
+    const btnClear   = document.getElementById('btn-clear');
+    const btnEnroll  = document.getElementById('btn-enroll');
+    const captGrid   = document.getElementById('captures-grid');
+    const captEmpty  = document.getElementById('captures-empty');
+    const captCount  = document.getElementById('capture-count');
+    const statusEl   = document.getElementById('enroll-status');
+    const enrolledList = document.getElementById('enrolled-list');
+
+    const MAX_CAPTURES = 10;
+    let capturedImages = [];   // base64 strings
+
+    /* ── Capture photo from server webcam ──────────────────── */
+    btnCapture.addEventListener('click', async () => {
+      if (capturedImages.length >= MAX_CAPTURES) {
+        showStatus('Maximum 10 photos reached.', 'error');
+        return;
+      }
+
+      btnCapture.disabled = true;
+      btnCapture.innerHTML = '<span class="spinner"></span> Capturing…';
+
+      try {
+        const res  = await fetch('/enroll_capture', { method: 'POST' });
+        const data = await res.json();
+
+        if (data.status !== 'ok') {
+          showStatus(data.msg || 'Capture failed.', 'error');
+          return;
+        }
+
+        capturedImages.push(data.image);
+        renderCaptures();
+        updateEnrollBtn();
+      } catch (err) {
+        showStatus('Failed to capture photo.', 'error');
+      } finally {
+        btnCapture.disabled = false;
+        btnCapture.innerHTML = '📷 Capture Photo';
+      }
+    });
+
+    /* ── Clear all captures ────────────────────────────────── */
+    btnClear.addEventListener('click', () => {
+      capturedImages = [];
+      renderCaptures();
+      updateEnrollBtn();
+    });
+
+    /* ── Render captured photos grid ───────────────────────── */
+    function renderCaptures() {
+      captCount.textContent = `${capturedImages.length} / ${MAX_CAPTURES}`;
+
+      if (capturedImages.length === 0) {
+        captGrid.innerHTML = '';
+        captGrid.appendChild(captEmpty);
+        captEmpty.style.display = 'block';
+        return;
+      }
+
+      captEmpty.style.display = 'none';
+      captGrid.innerHTML = '';
+
+      capturedImages.forEach((b64, idx) => {
+        const item = document.createElement('div');
+        item.className = 'capture-item';
+        item.innerHTML = `
+          <img src="data:image/jpeg;base64,${b64}" alt="Capture ${idx + 1}" />
+          <button class="remove-btn" data-idx="${idx}" title="Remove">✕</button>
+        `;
+        captGrid.appendChild(item);
+      });
+
+      // Attach remove handlers
+      captGrid.querySelectorAll('.remove-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          const idx = parseInt(e.target.dataset.idx);
+          capturedImages.splice(idx, 1);
+          renderCaptures();
+          updateEnrollBtn();
+        });
+      });
+    }
+
+    /* ── Enable/disable enroll button ──────────────────────── */
+    function updateEnrollBtn() {
+      const hasName   = inpName.value.trim().length > 0;
+      const hasPrn    = inpPrn.value.trim().length > 0;
+      const hasImages = capturedImages.length > 0;
+      btnEnroll.disabled = !(hasName && hasPrn && hasImages);
+    }
+
+    inpName.addEventListener('input', updateEnrollBtn);
+    inpPrn.addEventListener('input', updateEnrollBtn);
+
+    /* ── Save & Enroll ─────────────────────────────────────── */
+    btnEnroll.addEventListener('click', async () => {
+      const name     = inpName.value.trim();
+      const roll_no  = inpRoll.value.trim();
+      const division = inpDiv.value.trim();
+      const prn      = inpPrn.value.trim();
+
+      if (!name || !prn) {
+        showStatus('Name and PRN are required.', 'error');
+        return;
+      }
+      if (capturedImages.length === 0) {
+        showStatus('Capture at least one photo.', 'error');
+        return;
+      }
+
+      btnEnroll.disabled = true;
+      btnEnroll.innerHTML = '<span class="spinner"></span> Enrolling…';
+
+      try {
+        const res = await fetch('/enroll_save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, roll_no, division, prn, images: capturedImages }),
+        });
+        const data = await res.json();
+
+        if (data.status === 'ok') {
+          showStatus(
+            `✅ ${name} enrolled successfully! ${data.images_saved} photo(s) saved. Total students: ${data.students}.`,
+            'success'
+          );
+          // Reset form
+          inpName.value = '';
+          inpRoll.value = '';
+          inpDiv.value = '';
+          inpPrn.value = '';
+          capturedImages = [];
+          renderCaptures();
+          loadEnrolledStudents();
+        } else {
+          showStatus(data.msg || 'Enrollment failed.', 'error');
+        }
+      } catch (err) {
+        showStatus('Network error during enrollment.', 'error');
+      } finally {
+        btnEnroll.disabled = false;
+        btnEnroll.innerHTML = '✅ Save & Enroll Student';
+        updateEnrollBtn();
+      }
+    });
+
+    /* ── Status message ────────────────────────────────────── */
+    function showStatus(msg, type) {
+      statusEl.textContent = msg;
+      statusEl.className = `enroll-status ${type}`;
+      setTimeout(() => { statusEl.className = 'enroll-status'; }, 6000);
+    }
+
+    /* ── Load enrolled students ────────────────────────────── */
+    async function loadEnrolledStudents() {
+      try {
+        const res  = await fetch('/enrolled_students');
+        const data = await res.json();
+        const students = data.students || [];
+
+        if (students.length === 0) {
+          enrolledList.innerHTML = '<div class="enrolled-empty">No students enrolled yet.</div>';
+          return;
+        }
+
+        enrolledList.innerHTML = students.map(s => `
+          <div class="enrolled-item">
+            <span class="ei-name">${esc(s.name)}</span>
+            <span class="ei-field">Roll: ${esc(s.roll_no || '—')}</span>
+            <span class="ei-field">Div: ${esc(s.division || '—')}</span>
+            <span class="ei-field">PRN: ${esc(s.prn)}</span>
+          </div>
+        `).join('');
+      } catch {
+        enrolledList.innerHTML = '<div class="enrolled-empty">Failed to load students.</div>';
+      }
+    }
+
+    function esc(str) {
+      return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+                        .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    /* ── Init ──────────────────────────────────────────────── */
+    renderCaptures();
+    loadEnrolledStudents();
+  </script>
+</body>
+</html>

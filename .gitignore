@@ -11,6 +11,7 @@ env/
 # Logs and runtime files
 logs/
 *.log
+*.db
 
 # User-specific files
 .DS_Store

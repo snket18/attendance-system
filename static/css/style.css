@@ -118,6 +118,53 @@ body {
   border-radius: 8px;
 }
 
+/* ── Session Control Bar ───────────────────────────────────── */
+#session-bar {
+  display    : flex;
+  align-items: center;
+  gap        : 6px;
+}
+
+#session-bar select {
+  background  : var(--bg-card);
+  border      : 1px solid var(--border-bright);
+  border-radius: 7px;
+  color       : var(--txt-secondary);
+  font-family : var(--font-sans);
+  font-size   : 0.72rem;
+  padding     : 4px 8px;
+  cursor      : pointer;
+  transition  : border-color var(--transition), color var(--transition);
+  max-width   : 130px;
+  outline     : none;
+}
+#session-bar select:hover,
+#session-bar select:focus { border-color: var(--cyan); color: var(--txt-primary); }
+#session-bar select:disabled { opacity: 0.45; cursor: default; }
+
+.btn-session {
+  border      : none;
+  border-radius: 7px;
+  font-family : var(--font-sans);
+  font-size   : 0.72rem;
+  font-weight : 600;
+  padding     : 5px 12px;
+  cursor      : pointer;
+  transition  : background var(--transition), transform 0.1s;
+}
+.btn-session:active { transform: scale(0.96); }
+.btn-session.start {
+  background : var(--green);
+  color      : #04061a;
+}
+.btn-session.start:hover { background: #0dd68a; }
+.btn-session.end {
+  background : var(--red);
+  color      : #fff;
+}
+.btn-session.end:hover { background: #f87171; }
+
+
 /* ── Bento Grid ────────────────────────────────────────────── */
 #bento-grid {
   display: grid;
@@ -136,7 +183,7 @@ body {
   grid-column: 1 / 3;
   grid-row   : 3;
   display    : grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap        : 12px;
 }
 
@@ -531,8 +578,8 @@ body {
   #bottom-row  {
     grid-column: 1;
     grid-row   : 4;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows   : 1fr 1fr;
+    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-rows   : 1fr;
   }
   .report-grid { grid-template-columns: 1fr; }
   .header-left h1 { font-size: 0.65rem; }
