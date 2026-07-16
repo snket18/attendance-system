@@ -480,10 +480,10 @@ def admin_page():
 if __name__ == "__main__":
     print("=" * 55)
     print(" Smart Classroom AI - Phase 2.0")
-    print(" Dashboard -> http://127.0.0.1:5000")
-    print(" Admin     -> http://127.0.0.1:5000/admin")
+    print(" Dashboard -> http://127.0.0.1:5001")
+    print(" Admin     -> http://127.0.0.1:5001/admin")
     print("=" * 55)
     try:
-        app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+        app.run(host="0.0.0.0", port=5001, debug=False, threaded=True)
     finally:
         camera.release()

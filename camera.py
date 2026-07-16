@@ -9,12 +9,11 @@ from collections import Counter, deque
 from datetime import datetime
 
 try:
-    from ultralytics import YOLO as _YOLO
-    _YOLO_AVAILABLE = True
-except ImportError:
-    _YOLO_AVAILABLE = False
-    print("[phone] ultralytics not installed – phone detection disabled.")
-    print("[phone] Run: python -m pip install ultralytics")
+    from phone_detection import PhoneDetector
+    _PHONE_DETECTOR_AVAILABLE = True
+except ImportError as e:
+    _PHONE_DETECTOR_AVAILABLE = False
+    print(f"[phone] PhoneDetector import failed: {e} – phone detection disabled.")
 
 import mediapipe as mp
 import numpy as np
@@ -183,62 +182,8 @@ def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecogni
 
     return names, prns, recognizer, trained
 
-def _init_phone_detector():
-    """Load YOLOv8-nano for phone detection.
-
-    The nano model (~6 MB) is auto-downloaded on first use to the
-    ultralytics cache directory.  Returns None if ultralytics is not
-    installed so the rest of the pipeline continues to work.
-    """
-    if not _YOLO_AVAILABLE:
-        return None
-    try:
-        model = _YOLO("yolov8n.pt")
-        # Warm up: one dummy pass so the first real frame is not slow
-        import numpy as _np
-        model.predict(
-            source=_np.zeros((64, 64, 3), dtype=_np.uint8),
-            classes=[_PHONE_CLASS_ID],
-            conf=_PHONE_CONF,
-            verbose=False,
-        )
-        print("[phone] YOLOv8-nano loaded and warmed up.")
-        return model
-    except Exception as exc:
-        print(f"[phone] YOLO init failed: {exc} – phone detection disabled.")
-        return None
-
-
-def _detect_phones(
-    model,
-    infer_frame,
-    fw: int, fh: int,
-    infer_w: int, infer_h: int,
-) -> list[tuple[int, int, int, int]]:
-    """Run YOLO on *infer_frame*, return phone boxes in full-res coords.
-
-    Returns a list of (x1, y1, x2, y2) tuples in the coordinate space of
-    the original high-res render frame.
-    """
-    results = model.predict(
-        source=infer_frame,
-        classes=[_PHONE_CLASS_ID],
-        conf=_PHONE_CONF,
-        verbose=False,
-    )
-    boxes = []
-    scale_x = fw / infer_w
-    scale_y = fh / infer_h
-    for r in results:
-        for box in r.boxes:
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
-            boxes.append((
-                int(x1 * scale_x),
-                int(y1 * scale_y),
-                int(x2 * scale_x),
-                int(y2 * scale_y),
-            ))
-    return boxes
+# PhoneDetector encapsulates initialization and detection functions,
+# replacing the legacy _init_phone_detector and _detect_phones.
 
 
 def _correlate_phone_face(
@@ -832,10 +777,15 @@ class VideoCamera:
          self._recog_ready) = _load_known_faces()
 
         # ── Phone Detector (YOLOv8-nano) ───────────────────────────────
-        self._phone_model: object | None = _init_phone_detector()
-        # Cached phone boxes from last YOLO run (full-res pixel coords):
-        # each entry = (x1, y1, x2, y2)
+        self._phone_detector: PhoneDetector | None = None
+        if _PHONE_DETECTOR_AVAILABLE:
+            try:
+                self._phone_detector = PhoneDetector(model_path="yolov8n.pt", conf_threshold=0.60)
+            except Exception as e:
+                print(f"[phone] Failed to load PhoneDetector: {e}")
+        
         self._phone_boxes: list[tuple[int,int,int,int]] = []
+        self._raw_detections: list[dict] = []
         self._phone_frame_ctr: int = 0   # counts frames since last YOLO run
 
         # ── MediaPipe: allow up to 10 simultaneous faces (classroom mode) ──
@@ -1183,20 +1133,24 @@ class VideoCamera:
 
         # ── ②b Phone detection (YOLO, runs every _PHONE_DETECT_EVERY frames) ─
         self._phone_frame_ctr = (self._phone_frame_ctr + 1) % _PHONE_DETECT_EVERY
-        if self._phone_frame_ctr == 0 and self._phone_model is not None:
-            self._phone_boxes = _detect_phones(
-                self._phone_model, small, fw, fh, infer_w, infer_h)
-            # Draw phone boxes on full-res frame
-            for (px1, py1, px2, py2) in self._phone_boxes:
-                cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 30, 255), 2)
-                cv2.putText(frame, "PHONE", (px1, max(py1-6, 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 30, 255), 2)
-        elif self._phone_boxes:
-            # Redraw cached boxes so they persist between YOLO runs
-            for (px1, py1, px2, py2) in self._phone_boxes:
-                cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 30, 255), 2)
-                cv2.putText(frame, "PHONE", (px1, max(py1-6, 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 30, 255), 2)
+        if self._phone_frame_ctr == 0 and self._phone_detector is not None:
+            # Detect phones with confidence threshold 0.40 to keep attendance distraction logic working
+            self._raw_detections = self._phone_detector.detect(small, conf=0.40)
+            
+            # Map detections to full-res coordinates for gaze correlation
+            self._phone_boxes = [
+                (
+                    int(d["box"][0] * scale_x),
+                    int(d["box"][1] * scale_y),
+                    int(d["box"][2] * scale_x),
+                    int(d["box"][3] * scale_y)
+                )
+                for d in self._raw_detections
+            ]
+            
+        # Draw visual warnings for detected phones with confidence > 0.60
+        if self._phone_detector is not None and self._raw_detections:
+            self._phone_detector.draw_warnings(frame, self._raw_detections, scale_x=scale_x, scale_y=scale_y)
 
         # ── ③ Per-face inference loop ─────────────────────────────────────
         face_data: list[dict] = []
