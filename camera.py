@@ -116,12 +116,15 @@ def _process_photo_bytes(image_bytes: bytes):
     return _CLAHE.apply(face_crop)
 
 
-def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecognizer", bool]:
-    """Load student photos from NeonDB and train LBPH recognizer."""
-    names:  list[str] = []
-    prns:   list[str] = []
-    faces:  list      = []
-    labels: list[int] = []
+def _load_known_faces():
+    """Load student photos from NeonDB and build an SFace embedding gallery.
+
+    Returns (names, prns, gallery, ready) — gallery is a face_engine.Gallery
+    holding one 128-d embedding per enrolled photo.
+    """
+    from face_engine import get_engine, Gallery
+    engine  = get_engine()
+    gallery = Gallery()
 
     # Load from DB
     db_photos = []
@@ -134,7 +137,6 @@ def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecogni
             print(f"[enroll] DB load failed: {e}")
 
     # Group photos by PRN to assign consistent labels
-    from collections import defaultdict
     grouped: dict[str, dict] = {}  # prn -> {name, photos}
     for row in db_photos:
         prn  = row["prn"]
@@ -144,37 +146,32 @@ def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecogni
         grouped[prn]["photos"].append(row["photo"])
 
     for prn, data in grouped.items():
-        label   = len(names)
-        name    = data["name"]
-        samples = 0
+        label = len(gallery.names)
+        name  = data["name"]
+        added = 0
         for photo_bytes in data["photos"]:
-            face_crop = _process_photo_bytes(photo_bytes)
-            if face_crop is None:
+            arr = np.frombuffer(photo_bytes, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is None:
                 continue
-            variants = _augment_face(face_crop)
-            faces.extend(variants)
-            labels.extend([label] * len(variants))
-            samples += len(variants)
-        if samples > 0:
-            names.append(name)
-            prns.append(prn)
-            print(f"[enroll] {name} (PRN {prn}) – label {label}, {samples} training samples")
+            emb = engine.embedding_from_image(bgr)
+            if emb is None:
+                continue
+            gallery.embeddings.append(emb)
+            gallery.labels.append(label)
+            added += 1
+        if added > 0:
+            gallery.names.append(name)
+            gallery.prns.append(prn)
+            print(f"[enroll] {name} (PRN {prn}) – label {label}, {added} embedding(s)")
 
-    # ── Train LBPH ────────────────────────────────────────────────────
-    # radius=2, neighbors=16 give a richer histogram than the default (1,8)
-    # and are less sensitive to small lighting / pose differences.
-    recognizer = cv2.face.LBPHFaceRecognizer_create(
-        radius=2, neighbors=16, grid_x=8, grid_y=8)
-
-    trained = len(faces) > 0
-    if trained:
-        recognizer.train(faces, np.array(labels, dtype=np.int32))
-        print(f"[enroll] LBPH trained: {len(names)} student(s), "
-              f"{len(faces)} total samples.")
+    if gallery.ready:
+        print(f"[enroll] SFace gallery ready: {len(gallery.names)} student(s), "
+              f"{len(gallery.embeddings)} embeddings.")
     else:
         print("[enroll] WARNING: No profiles found – recognition disabled.")
 
-    return names, prns, recognizer, trained
+    return gallery.names, gallery.prns, gallery, gallery.ready
 
 
 # ---------------------------------------------------------------------------
@@ -323,8 +320,8 @@ RIGHT_EYE_TOP   = 159;  RIGHT_EYE_BOTTOM= 145
 # Detection thresholds
 # ---------------------------------------------------------------------------
 EAR_THRESHOLD   = 0.21
-YAW_THRESHOLD   = 25.0
-PITCH_THRESHOLD = 20.0
+YAW_THRESHOLD   = 18.0
+PITCH_THRESHOLD = 14.0
 
 GAZE_H_LOW  = 0.38
 GAZE_H_HIGH = 0.62
@@ -332,10 +329,10 @@ GAZE_V_LOW  = 0.30
 GAZE_V_HIGH = 0.75
 
 # Focus score penalty weights
-GAZE_AWAY_PENALTY = 28.0
-HEAD_YAW_SCALE    = 0.6
-HEAD_PITCH_SCALE  = 0.4
-EAR_PEN_PER_FRAME = 2.0
+GAZE_AWAY_PENALTY = 35.0
+HEAD_YAW_SCALE    = 1.2
+HEAD_PITCH_SCALE  = 0.9
+EAR_PEN_PER_FRAME = 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -829,6 +826,18 @@ class VideoCamera:
         self._name_streak:   dict[str, int] = {}
         self._name_attended: set[str]       = set()
 
+        # ── Background face-recognition worker (keeps render thread ML-free) ──
+        # The render loop stashes the latest frame in _recog_input; a daemon
+        # thread runs YuNet+SFace on it and publishes labels to _recog_results.
+        self._recog_input:        np.ndarray | None = None
+        self._recog_input_lock    = threading.Lock()
+        self._recog_results:      list[dict]        = []
+        self._recog_results_lock  = threading.Lock()
+        self._recog_thread = threading.Thread(
+            target=self._recog_loop, daemon=True, name="RecogThread")
+        self._recog_thread.start()
+        print("[camera] Background recognition thread started.")
+
         # ── Producer / consumer decoupling ────────────────────────────────
         # A background daemon thread runs the full capture+inference pipeline
         # and stores the finished JPEG in _latest_jpg.  The Flask /video_feed
@@ -873,7 +882,7 @@ class VideoCamera:
             self._face_state[face_id] = {
                 "boredom":   BoredomTracker(),
                 "ear_ctr":   0,
-                "focus_hist": deque(maxlen=30),
+                "focus_hist": deque(maxlen=10),
                 # Last known identity for this face slot (cached between recog frames)
                 "name":      "Unknown",
                 "prn":       "—",
@@ -898,53 +907,30 @@ class VideoCamera:
         if not self._recog_ready:
             return state["name"], state["prn"]
 
-        # ── Frame-skip: run LBPH only every N frames per face slot ────────
-        state["recog_ctr"] = (state["recog_ctr"] + 1) % _RECOG_EVERY_N
-        if state["recog_ctr"] != 0:
-            return state["name"], state["prn"]
+        # Stash the latest full-res frame for the background recognition worker.
+        # The heavy YuNet+SFace work runs OFF this render thread (see _recog_loop),
+        # so the video stays smooth regardless of recognition cost.
+        with self._recog_input_lock:
+            self._recog_input = full_frame
 
-        # ── Run Haar cascade on FULL frame (matches enrollment exactly) ──────
+        # ── Look up the nearest cached recognition result (instant, no ML) ────
         fh, fw = full_frame.shape[:2]
-        gray_full = cv2.cvtColor(full_frame, cv2.COLOR_BGR2GRAY)
-        haar_faces = _face_cascade.detectMultiScale(
-            gray_full, scaleFactor=1.1, minNeighbors=4, minSize=(60, 60))
-
-        if len(haar_faces) == 0:
-            return state["name"], state["prn"]
-
-        # Pick face closest to the MediaPipe landmark centre
         xs = np.clip((lms[:, 0] * scale_x).astype(int), 0, fw - 1)
         ys = np.clip((lms[:, 1] * scale_y).astype(int), 0, fh - 1)
         cx, cy = int(xs.mean()), int(ys.mean())
-        haar_faces = sorted(haar_faces,
-            key=lambda r: abs(r[0]+r[2]//2 - cx) + abs(r[1]+r[3]//2 - cy))
-        x, y, w, h = haar_faces[0]
 
-        pad = int(max(w, h) * 0.2)
-        x1 = max(0, x - pad);  y1 = max(0, y - pad)
-        x2 = min(fw, x + w + pad); y2 = min(fh, y + h + pad)
+        with self._recog_results_lock:
+            results = list(self._recog_results)
 
-        gray_crop = gray_full[y1:y2, x1:x2]
-        if gray_crop.size == 0:
-            return state["name"], state["prn"]
-        gray_crop = cv2.resize(gray_crop, (200, 200))
-        gray_crop = _CLAHE.apply(gray_crop)
+        if results:
+            best = min(results, key=lambda r: abs(r["cx"] - cx) + abs(r["cy"] - cy))
+            # Only trust the cached label if it's spatially close to this face.
+            if abs(best["cx"] - cx) + abs(best["cy"] - cy) < fw * 0.5:
+                state["name"] = best["name"]
+                state["prn"]  = best["prn"]
 
-        label, confidence = self._recognizer.predict(gray_crop)
-
-        name_guess = self._known_names[label] if 0 <= label < len(self._known_names) else "?"
-        print(f"[recog] best={name_guess} conf={confidence:.1f} threshold={_LBPH_THRESHOLD} ready={self._recog_ready}")
-
-        if confidence <= _LBPH_THRESHOLD and 0 <= label < len(self._known_names):
-            matched_name = self._known_names[label]
-            matched_prn  = self._known_prns[label]
-        else:
-            matched_name = "Unknown"
-            matched_prn  = "—"
-
-        # Cache in the face slot so overlay shows the right label
-        state["name"] = matched_name
-        state["prn"]  = matched_prn
+        matched_name = state["name"]
+        matched_prn  = state["prn"]
 
         # ── Name-keyed attendance streak (survives face_id reshuffling) ────
         if matched_name != "Unknown":
@@ -955,10 +941,48 @@ class VideoCamera:
                     and matched_name not in self._name_attended):
                 self._name_attended.add(matched_name)
                 self.logger.mark_present(matched_name, matched_prn)
-                print(f"[attendance] Marked: {matched_name} "
-                      f"(PRN {matched_prn}) conf={confidence:.1f}")
+                print(f"[attendance] Marked: {matched_name} (PRN {matched_prn})")
 
         return state["name"], state["prn"]
+
+    def _recog_loop(self) -> None:
+        """Background worker: runs YuNet + SFace on the latest frame at a low
+        cadence and publishes results, keeping the render thread ML-free."""
+        from face_engine import get_engine, COSINE_THRESHOLD
+        engine = get_engine()
+        while True:
+            if not self._recog_ready:
+                time.sleep(0.5)
+                continue
+            with self._recog_input_lock:
+                frame = None if self._recog_input is None else self._recog_input.copy()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+
+            results = []
+            try:
+                faces = engine.detect(frame)
+                if faces is not None:
+                    for f in faces:
+                        emb = engine.embedding(frame, f)
+                        name, prn, sim = self._recognizer.match(emb)
+                        results.append({
+                            "cx":   float(f[0] + f[2] / 2.0),
+                            "cy":   float(f[1] + f[3] / 2.0),
+                            "name": name or "Unknown",
+                            "prn":  prn or "—",
+                            "sim":  sim,
+                        })
+                        print(f"[recog] best={name or '?'} similarity={sim:.3f} "
+                              f"threshold={COSINE_THRESHOLD}")
+            except Exception as e:
+                print(f"[recog] worker error: {e}")
+
+            with self._recog_results_lock:
+                self._recog_results = results
+
+            time.sleep(0.35)   # ~3 recognitions/sec, off the render path
 
     def _focus_score(self, face_id: int,
                      ear: float, yaw: float, pitch: float,
@@ -979,8 +1003,8 @@ class VideoCamera:
         else:
             state["ear_ctr"] = max(0, state["ear_ctr"] - 2)
 
-        score -= min(20.0, max(0.0, abs(yaw)   - YAW_THRESHOLD)   * HEAD_YAW_SCALE)
-        score -= min(10.0, max(0.0, abs(pitch)  - PITCH_THRESHOLD) * HEAD_PITCH_SCALE)
+        score -= min(40.0, max(0.0, abs(yaw)   - YAW_THRESHOLD)   * HEAD_YAW_SCALE)
+        score -= min(30.0, max(0.0, abs(pitch)  - PITCH_THRESHOLD) * HEAD_PITCH_SCALE)
 
         if is_distracted:
             score -= GAZE_AWAY_PENALTY

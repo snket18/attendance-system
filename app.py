@@ -191,26 +191,15 @@ def capture_training():
     if not ok or frame is None:
         return jsonify({"error": "Could not capture frame"}), 500
 
-    # Detect face and crop it before saving
-    import numpy as np
-    from camera import _face_cascade, _CLAHE
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    detected = _face_cascade.detectMultiScale(
-        gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
-
-    if len(detected) == 0:
+    # Validate a face is present (YuNet, same detector used at recognition time)
+    # and save the FULL frame so enrollment and inference embed identically.
+    from face_engine import get_engine
+    engine = get_engine()
+    faces = engine.detect(frame)
+    if faces is None or len(faces) == 0:
         return jsonify({"error": "No face detected in frame. Look directly at the camera."}), 400
 
-    detected = sorted(detected, key=lambda r: r[2]*r[3], reverse=True)
-    x, y, w, h = detected[0]
-    # Add padding around face
-    pad = int(max(w, h) * 0.2)
-    fh, fw = frame.shape[:2]
-    x1 = max(0, x - pad); y1 = max(0, y - pad)
-    x2 = min(fw, x + w + pad); y2 = min(fh, y + h + pad)
-    face_crop = frame[y1:y2, x1:x2]
-
-    _, buf = cv2.imencode(".jpg", face_crop)
+    _, buf = cv2.imencode(".jpg", frame)
     image_bytes = buf.tobytes()
 
     # Save to NeonDB
