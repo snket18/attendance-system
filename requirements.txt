@@ -6,7 +6,7 @@ flask-sqlalchemy>=3.1.0
 numpy>=1.26.0
 mediapipe>=0.10.0
 
-# Face recognition uses the LBPH recognizer built into opencv-contrib-python.
+# Face recognition uses OpenCV's YuNet + SFace; both .onnx model files ship with the project.
 # NO dlib / cmake / C++ build tools required.
 opencv-contrib-python>=4.9.0
 

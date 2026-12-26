@@ -93,9 +93,12 @@ class SessionLog(db.Model):
     timetable_id  = db.Column(db.Integer,  db.ForeignKey("timetable.id"), nullable=True)
     teacher_id    = db.Column(db.Integer,  db.ForeignKey("teachers.id"),  nullable=True)
     subject_id    = db.Column(db.Integer,  db.ForeignKey("subjects.id"),  nullable=True)
-    started_at    = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    started_at    = db.Column(db.DateTime, default=datetime.now, nullable=False)
     ended_at      = db.Column(db.DateTime, nullable=True)
     notes         = db.Column(db.Text,     default="")
+    # Everyone enrolled when the class took place, as JSON. Kept per session so
+    # old absent lists stay correct when students join or leave later.
+    roster        = db.Column(db.Text,     default="[]")
 
     teacher    = db.relationship("Teacher",   back_populates="sessions")
     subject    = db.relationship("Subject",   back_populates="sessions")
@@ -138,7 +141,7 @@ class AttendanceRecord(db.Model):
     student_name    = db.Column(db.String(100), nullable=False)
     student_prn     = db.Column(db.String(30),  nullable=False)
     student_roll_no = db.Column(db.String(30),  default="")
-    marked_at       = db.Column(db.DateTime,    default=datetime.utcnow)
+    marked_at       = db.Column(db.DateTime,    default=datetime.now)
 
     session = db.relationship("SessionLog", back_populates="attendance")
 
@@ -161,7 +164,7 @@ class MetricsLog(db.Model):
 
     id             = db.Column(db.Integer,  primary_key=True)
     session_log_id = db.Column(db.Integer,  db.ForeignKey("session_logs.id"), nullable=False)
-    timestamp      = db.Column(db.DateTime, default=datetime.utcnow)
+    timestamp      = db.Column(db.DateTime, default=datetime.now)
     ear            = db.Column(db.Float,    default=0.0)
     yaw            = db.Column(db.Float,    default=0.0)
     pitch          = db.Column(db.Float,    default=0.0)
@@ -171,6 +174,7 @@ class MetricsLog(db.Model):
     emotion        = db.Column(db.String(20), default="")
     boredom        = db.Column(db.Float,    default=0.0)
     face_count     = db.Column(db.Integer,  default=0)
+    phone_alerts   = db.Column(db.Integer,  default=0)
 
     session = db.relationship("SessionLog", back_populates="metrics")
 
@@ -186,4 +190,5 @@ class MetricsLog(db.Model):
             "emotion":     self.emotion,
             "boredom":     self.boredom,
             "face_count":  self.face_count,
+            "phone_alerts": self.phone_alerts,
         }

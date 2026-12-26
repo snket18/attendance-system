@@ -1,0 +1,9 @@
+<header class="site-header">
+  <a class="brand" href="/">Smart Classroom</a>
+  <nav aria-label="Main">
+    {% for key, url, label in [('dashboard', '/', 'Dashboard'), ('students', '/enroll', 'Students'),
+                               ('sessions', '/sessions', 'Sessions'), ('setup', '/admin', 'Setup')] %}
+    <a href="{{ url }}"{% if key == active %} aria-current="page"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </nav>
+</header>

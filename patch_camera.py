@@ -6,7 +6,7 @@ with open(camera_file, "r", encoding="utf-8") as f:
     code = f.read()
 
 # 1. Update Threshold
-code = code.replace("_LBPH_THRESHOLD = 140.0", "_LBPH_THRESHOLD = 170.0")
+code = code.replace("_LBPH_THRESHOLD = 170.0", "_LBPH_THRESHOLD = 140.0")
 
 # 2. Add student_info helpers after _PROFILES_DIR
 student_info_code = """

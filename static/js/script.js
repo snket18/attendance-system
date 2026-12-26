@@ -1,631 +1,349 @@
-/**
- * Smart Classroom AI — Teacher Command Center
- * script.js v4.0.0  (Phase 2 — SQLite Session Control)
- *
- * Responsibilities:
- *  1. Poll /data_stream (SSE) → update aggregate classroom metrics
- *  2. Poll /attendance_live  → update live attendance roster panel
- *  3. Drive Chart.js with rolling class-average focus baseline
- *  4. Session timer
- *  5. Report modal with attendance table + focus analytics
- *  6. Gear menu: export CSV / JSON / report / reset / past sessions / admin
- *  7. Session control bar: teacher × subject selection, Start / End buttons
- */
+/* Smart Classroom dashboard.
+   /data_stream (SSE) drives the camera status, engagement and running session;
+   /attendance_live is polled for the present and absent lists. */
 
 'use strict';
 
-/* ══════════════════════════════════════════════════════════════
-   DOM refs
-   ══════════════════════════════════════════════════════════════ */
-const $ = id => document.getElementById(id);
+/* ── Attendance ─────────────────────────────────────────────── */
+let roster     = { students: [], enrolled: [], has_session: false };
+let tab        = 'present';
+let division   = '';
+let latestPoll = 0;      // answers that arrive out of order are ignored
+let drawn      = '';     // what the list shows now, to avoid needless redraws
 
-const elFps        = $('val-fps');
-const elScore      = $('val-score');
-const elEmotion    = $('val-emotion');
-const elBoredom    = $('val-boredom');
-const elBoredomBar = $('boredom-bar-fill');
-const elPresent    = $('val-present');
-const elBadgeCount = $('badge-count');
-const elBadgeFaces = $('badge-faces');
-const elFaceCount  = $('overlay-face-count');
-const elClock      = $('session-clock');
-const elRosterList = $('roster-list');
-const elRosterEmpty= $('roster-empty');
-const elRosterCount= $('roster-count');
-const elPhoneAlerts= $('badge-phone');   // phone-alert badge (may be null until DOM ready)
+async function loadAttendance() {
+  const poll = ++latestPoll;
+  try {
+    const data = await api('/attendance_live');
+    if (poll !== latestPoll) return;
+    roster = data;
+    renderAttendance();
+  } catch (err) {
+    console.warn('[attendance]', err.message);
+  }
+}
 
-// Session control bar
-const selTeacher       = $('sel-teacher');
-const selSubject       = $('sel-subject');
-const btnSessionStart  = $('btn-session-start');
-const btnSessionEnd    = $('btn-session-end');
+function renderAttendance() {
+  const enrolled = new Map(roster.enrolled.map(s => [s.prn, s]));
+  const divisions = [...new Set(roster.enrolled.map(s => s.division).filter(Boolean))].sort();
+  if (!divisions.includes(division)) division = '';
 
-let _sessionActive = false;
+  const inDivision = s => !division || enrolled.get(s.prn)?.division === division;
+  const presentPrns = new Set(roster.students.map(s => s.prn));
+  const lists = {
+    present: roster.students.filter(inDivision)
+      .sort((a, b) => b.marked_at.localeCompare(a.marked_at)),       // newest first
+    absent: roster.enrolled.filter(s => inDivision(s) && !presentPrns.has(s.prn))
+      .sort((a, b) => a.roll_no.localeCompare(b.roll_no, undefined, { numeric: true })),
+  };
+  const query = $('search').value.trim().toLowerCase();
+  const rows = lists[tab].filter(s =>
+    [s.name, s.roll_no, s.prn].some(v => (v ?? '').toLowerCase().includes(query)));
 
-/* ══════════════════════════════════════════════════════════════
-   Chart.js — Class Focus Timeline
-   ══════════════════════════════════════════════════════════════ */
-const MAX_POINTS = 60;
+  const state = JSON.stringify([rows, lists.present.length, lists.absent.length, divisions,
+                                division, tab, query, roster.has_session, session?.id]);
+  if (state === drawn) return;
+  drawn = state;
 
-const focusChart = new Chart($('focus-chart').getContext('2d'), {
-  type: 'line',
-  data: {
-    labels  : [],
-    datasets: [{
-      label          : 'Class Avg Focus',
-      data           : [],
-      borderColor    : '#06b6d4',
-      backgroundColor: 'rgba(6,182,212,0.08)',
-      borderWidth    : 2,
-      pointRadius    : 0,
-      tension        : 0.4,
-      fill           : true,
-    }],
-  },
-  options: {
-    responsive        : true,
-    maintainAspectRatio: false,
-    animation         : false,
-    plugins: {
-      legend: { display: false },
-      tooltip: {
-        callbacks: {
-          label: ctx => ` Focus: ${ctx.parsed.y.toFixed(1)}%`
-        }
-      }
-    },
-    scales: {
-      x: {
-        ticks: { color: '#4a5280', font: { family: 'JetBrains Mono', size: 10 },
-                 maxTicksLimit: 8 },
-        grid : { color: 'rgba(255,255,255,0.03)' },
-      },
-      y: {
-        min  : 0,
-        max  : 100,
-        ticks: { color: '#4a5280', font: { family: 'JetBrains Mono', size: 10 },
-                 callback: v => v + '%' },
-        grid : { color: 'rgba(255,255,255,0.05)' },
-      },
-    },
-  },
+  const { has_session: hasSession } = roster;
+  const total = lists.present.length + lists.absent.length;
+  $('attendance-count').textContent = hasSession ? `${lists.present.length} of ${total} present` : 'Attendance';
+  $('attendance-tools').classList.toggle('hidden', !hasSession);
+  $('btn-report').classList.toggle('hidden', !hasSession);
+  $('tab-present').textContent = `Present ${lists.present.length}`;
+  $('tab-absent').textContent  = `Absent ${lists.absent.length}`;
+  $('tab-present').setAttribute('aria-pressed', tab === 'present');
+  $('tab-absent').setAttribute('aria-pressed', tab === 'absent');
+
+  $('sel-division').classList.toggle('hidden', !hasSession || divisions.length < 2);
+  $('sel-division').innerHTML = '<option value="">All divisions</option>' +
+    divisions.map(d => `<option value="${escHtml(d)}">Division ${escHtml(d)}</option>`).join('');
+  $('sel-division').value = division;
+
+  $('student-list').innerHTML = hasSession ? rows.map(studentRow).join('') : '';
+  $('list-empty').classList.toggle('hidden', hasSession && rows.length > 0);
+  $('list-empty').textContent = emptyText(hasSession, query);
+}
+
+function studentRow(s) {
+  const details = [s.roll_no && `Roll ${s.roll_no}`, `PRN ${s.prn}`,
+                   s.marked_at && `at ${s.marked_at.split(' ')[1].slice(0, 5)}`];
+  const action = tab === 'present' ? 'Remove' : 'Mark present';
+  return `<li>
+    <div class="who">
+      <div class="name">${escHtml(s.name)}</div>
+      <div class="detail">${escHtml(details.filter(Boolean).join(' · '))}</div>
+    </div>
+    ${session ? `<button class="btn" data-prn="${escHtml(s.prn)}" data-name="${escHtml(s.name)}"
+        aria-label="${action}: ${escHtml(s.name)}">${action}</button>` : ''}
+  </li>`;
+}
+
+function emptyText(hasSession, query) {
+  if (!roster.enrolled.length && !roster.students.length) return 'No students yet. Add them on the Students page.';
+  if (!hasSession) return 'Start a session to take attendance.';
+  if (query) return 'No student matches your search.';
+  if (tab === 'absent') return 'Everyone is present.';
+  return session ? 'Nobody recognised yet. Students appear here as the camera sees them.'
+                 : 'Nobody was marked present.';
+}
+
+$('student-list').addEventListener('click', async e => {
+  const button = e.target.closest('button[data-prn]');
+  if (!button) return;
+  const { prn, name } = button.dataset;
+  const remove = tab === 'present';
+  button.disabled = true;
+  try {
+    await api(`/api/attendance/${encodeURIComponent(prn)}`, { method: remove ? 'DELETE' : 'PUT' });
+    showToast(remove ? `${name} removed. The camera won't mark them again this session.`
+                     : `${name} marked present.`);
+  } catch (err) {
+    button.disabled = false;
+    showToast(err.message, 'error');
+  }
+  loadAttendance();
 });
 
-function pushChartPoint(focusScore) {
-  const now    = new Date();
-  const label  = `${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
-  const ds     = focusChart.data;
+for (const name of ['present', 'absent']) {
+  $(`tab-${name}`).addEventListener('click', () => { tab = name; renderAttendance(); });
+}
+$('search').addEventListener('input', renderAttendance);
+$('sel-division').addEventListener('change', e => { division = e.target.value; renderAttendance(); });
 
-  ds.labels.push(label);
-  ds.datasets[0].data.push(focusScore);
+/* ── Session ────────────────────────────────────────────────── */
+let session    = null;   // running session as reported by the server, or null
+let clockStart = 0;
+let slotId     = null;   // timetable slot that was suggested
+let userPicked = false;
 
-  if (ds.labels.length > MAX_POINTS) {
-    ds.labels.shift();
-    ds.datasets[0].data.shift();
+const selTeacher = $('sel-teacher');
+const selSubject = $('sel-subject');
+const selectedText = sel => sel.selectedOptions[0]?.textContent ?? '';
+
+/* Sync the page with the server's session, so refreshes and other tabs agree. */
+function applySession(next) {
+  const changed = (next?.id ?? null) !== (session?.id ?? null);
+  session = next;
+  if (next) clockStart = Date.now() - next.elapsed_sec * 1000;
+  if (!changed) return;
+  if (next) {
+    clearChart();
+    tab = 'present';
+    $('search').value = '';
   }
-
-  // Colour the line based on the mean focus of the visible window
-  const vis  = ds.datasets[0].data;
-  const mean = vis.reduce((a, b) => a + b, 0) / vis.length;
-  ds.datasets[0].borderColor     = mean >= 60 ? '#06b6d4' : '#f59e0b';
-  ds.datasets[0].backgroundColor = mean >= 60 ? 'rgba(6,182,212,0.08)' : 'rgba(245,158,11,0.08)';
-
-  focusChart.update('none');
+  showSession();
+  renderAttendance();
+  loadAttendance();
 }
 
-/* ══════════════════════════════════════════════════════════════
-   Session Clock
-   ══════════════════════════════════════════════════════════════ */
-const _sessionStart = Date.now();
+function showSession() {
+  $('session-setup').classList.toggle('hidden', session !== null);
+  $('session-running').classList.toggle('hidden', session === null);
+  if (session) {
+    selTeacher.value = session.teacher_id;
+    selSubject.value = session.subject_id;
+    $('session-title').textContent   = selectedText(selSubject);
+    $('session-teacher').textContent = selectedText(selTeacher);
+  }
+  tickClock();
+}
 
 function tickClock() {
-  const elapsed = Math.floor((Date.now() - _sessionStart) / 1000);
-  const h = String(Math.floor(elapsed / 3600)).padStart(2, '0');
-  const m = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
-  const s = String(elapsed % 60).padStart(2, '0');
-  elClock.textContent = `${h}:${m}:${s}`;
+  if (!session) return;
+  const s = Math.max(0, Math.floor((Date.now() - clockStart) / 1000));
+  $('session-clock').textContent = [s / 3600, s / 60 % 60, s % 60]
+    .map(n => String(Math.floor(n)).padStart(2, '0')).join(':');
 }
-setInterval(tickClock, 1000);
 
-/* ══════════════════════════════════════════════════════════════
-   SSE — /data_stream (classroom aggregate metrics)
-   ══════════════════════════════════════════════════════════════ */
-let _lastFocusPush    = 0;
-let _phoneAlertShown  = false;   // prevents toast spam
+async function loadChoices() {
+  try {
+    const [{ teachers }, { subjects }] = await Promise.all([api('/api/teachers'), api('/api/subjects')]);
+    teachers.forEach(t => selTeacher.add(new Option(t.name, t.id)));
+    subjects.forEach(s => selSubject.add(new Option(`${s.name} (${s.code})`, s.id)));
+    showSession();
+    suggestFromTimetable();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
-function connectStream() {
-  const es = new EventSource('/data_stream');
+/* Preselect the class scheduled right now, unless the teacher already chose one. */
+async function suggestFromTimetable() {
+  if (session || userPicked) return;
+  try {
+    const { slot } = await api('/api/timetable/current');
+    if (session || userPicked || !slot || slot.id === slotId) return;
+    selTeacher.value = slot.teacher_id;
+    selSubject.value = slot.subject_id;
+    slotId = slot.id;
+    showToast(`From your timetable: ${slot.subject}, ${slot.start_time}–${slot.end_time}`);
+  } catch (err) {
+    console.warn('[timetable]', err.message);
+  }
+}
 
-  es.addEventListener('metrics', e => {
-    try {
-      const m = JSON.parse(e.data);
-      applyMetrics(m);
-    } catch (_) { /* ignore malformed events */ }
+[selTeacher, selSubject].forEach(sel => sel.addEventListener('change', () => { userPicked = true; }));
+
+$('btn-session-start').addEventListener('click', async () => {
+  if (!selTeacher.value || !selSubject.value) {
+    showToast('Choose a teacher and a subject first.', 'error');
+    return;
+  }
+  try {
+    const data = await api('/api/session/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ teacher_id: +selTeacher.value, subject_id: +selSubject.value, timetable_id: slotId }),
+    });
+    applySession({ id: data.session_id, teacher_id: data.teacher_id, subject_id: data.subject_id, elapsed_sec: 0 });
+  } catch (err) { showToast(err.message, 'error'); }
+});
+
+$('btn-session-end').addEventListener('click', async () => {
+  if (!confirm('End this session? Attendance is saved.')) return;
+  try {
+    await api('/api/session/end', { method: 'POST' });
+    applySession(null);
+    userPicked = false;
+    showToast('Session ended and saved.');
+  } catch (err) { showToast(err.message, 'error'); }
+});
+
+/* ── Camera status and engagement ───────────────────────────── */
+const MAX_POINTS = 60;
+let chart = null;        // stays null if Chart.js could not be downloaded
+let lastPoint = 0;
+
+function createChart() {
+  if (!window.Chart) return;
+  const css = getComputedStyle(document.documentElement);
+  const muted = css.getPropertyValue('--txt-muted');
+  const font = { family: css.getPropertyValue('--font-sans'), size: 12 };
+  chart = new Chart($('focus-chart'), {
+    type: 'line',
+    data: { labels: [], datasets: [{ data: [], borderColor: css.getPropertyValue('--accent'),
+                                     borderWidth: 2, pointRadius: 0, pointHitRadius: 12, tension: 0.3 }] },
+    options: {
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: { legend: { display: false }, tooltip: { displayColors: false,
+        callbacks: { label: c => `Focus ${c.parsed.y.toFixed(0)}%` } } },
+      scales: {
+        x: { ticks: { color: muted, font, maxTicksLimit: 5, maxRotation: 0 }, grid: { display: false } },
+        y: { min: 0, max: 100, ticks: { color: muted, font, stepSize: 50, callback: v => `${v}%` },
+             grid: { color: css.getPropertyValue('--border') }, border: { display: false } },
+      },
+    },
   });
+}
 
-  es.onerror = () => {
-    es.close();
-    setTimeout(connectStream, 3000);
-  };
+function addPoint(focus) {
+  if (!chart || Date.now() - lastPoint < 2000) return;
+  lastPoint = Date.now();
+  const { labels, datasets: [{ data }] } = chart.data;
+  labels.push(new Date().toTimeString().slice(0, 8));
+  data.push(focus);
+  if (labels.length > MAX_POINTS) { labels.shift(); data.shift(); }
+  chart.update();
+}
+
+function clearChart() {
+  if (!chart) return;
+  chart.data.labels = [];
+  chart.data.datasets[0].data = [];
+  chart.update();
+}
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+let phoneSeen = false;
+
+/* Only touch the page when the text changes, so screen readers aren't spammed. */
+function setText(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
 }
 
 function applyMetrics(m) {
-  /* FPS */
-  elFps.textContent = `${m.fps?.toFixed(1) ?? '—'} FPS`;
+  applySession(m.session ?? null);
 
-  /* Class average focus */
-  const focus = m.focus_score ?? 0;
-  elScore.textContent = `${focus.toFixed(1)}%`;
+  const inView = m.people_in_view ?? 0;
+  setText('camera-text', inView ? `${plural(inView, 'person', 'people')} in view`
+    : m.status === 'Face Hidden' ? 'Someone is here, but their face is hidden'
+    : 'No one in view');
 
-  /* Push to chart every ~2 s */
-  const now = Date.now();
-  if (now - _lastFocusPush > 2000) {
-    pushChartPoint(focus);
-    _lastFocusPush = now;
-  }
+  const phones = m.phone_alerts ?? 0;
+  $('phone-text').classList.toggle('hidden', !phones);
+  setText('phone-text', phones ? `${plural(phones, 'phone', 'phones')} in use` : '');
+  if (phones && !phoneSeen) showToast(`${plural(phones, 'phone', 'phones')} spotted.`, 'error');
+  phoneSeen = phones > 0;
 
-  /* Face count badges */
-  const fc = m.face_count ?? 0;
-  elFaceCount.textContent = fc;
-  elBadgeFaces.textContent = fc;
-
-  /* Dominant emotion */
-  elEmotion.textContent = m.emotion ?? '—';
-
-  /* Room boredom */
-  const bPct = ((m.boredom ?? 0) * 100);
-  elBoredom.textContent = `${bPct.toFixed(0)}%`;
-  elBoredomBar.style.width      = `${Math.min(bPct, 100)}%`;
-  elBoredomBar.style.background = bPct > 60
-    ? '#ef4444'
-    : bPct > 35 ? '#f59e0b' : '#06b6d4';
-
-  /* Phone alerts */
-  const alerts = m.phone_alerts ?? 0;
-  if (elPhoneAlerts) {
-    elPhoneAlerts.textContent = alerts;
-    const badge = elPhoneAlerts.closest('.header-badge');
-    if (badge) {
-      badge.style.display = alerts > 0 ? 'flex' : 'none';
-    }
-  }
-  // One-shot toast when alert fires
-  if (alerts > 0 && !_phoneAlertShown) {
-    _phoneAlertShown = true;
-    showToast(`⚠️ ${alerts} student${alerts > 1 ? 's' : ''} using phone!`, 'error');
-  } else if (alerts === 0) {
-    _phoneAlertShown = false;
-  }
+  // Focus is measured only on faces close enough to the camera.
+  const measured = m.face_count ?? 0;
+  setText('val-focus', measured ? `${Math.round(m.focus_score)}%` : '—');
+  setText('engagement-note', measured
+    ? `Average focus of ${plural(measured, 'student', 'students')} near the camera. ` +
+      `Mood: ${m.emotion.toLowerCase()}, boredom ${Math.round(m.boredom * 100)}%. Rough estimates.`
+    : inView ? 'Students are too far away to measure focus.' : 'No faces to measure.');
+  if (measured) addPoint(m.focus_score);
 }
 
-connectStream();
-
-/* ══════════════════════════════════════════════════════════════
-   Attendance Roster Poll — /attendance_live every 3 s
-   ══════════════════════════════════════════════════════════════ */
-const _knownPrns = new Set();   // track who we've already added to DOM
-
-async function pollAttendance() {
-  try {
-    const res  = await fetch('/attendance_live');
-    const data = await res.json();
-
-    const students = data.students ?? [];
-    const total    = data.total_present ?? 0;
-
-    /* Update header badge & bottom card */
-    elBadgeCount.textContent = total;
-    elPresent.textContent    = total;
-    elRosterCount.textContent = `${total} student${total !== 1 ? 's' : ''}`;
-
-    /* Show / hide empty placeholder */
-    elRosterEmpty.style.display = total === 0 ? 'flex' : 'none';
-
-    /* Append new entries (do NOT rebuild from scratch → no flicker) */
-    students.forEach(s => {
-      if (_knownPrns.has(s.prn)) return;   // already rendered
-      _knownPrns.add(s.prn);
-
-      const li = document.createElement('li');
-      li.className = 'roster-entry';
-      li.id        = `roster-${s.prn}`;
-
-      const [datePart, timePart] = (s.marked_at ?? '').split(' ');
-      const displayTime = timePart ?? s.marked_at ?? '';
-
-      li.innerHTML = `
-        <div class="roster-dot"></div>
-        <span class="roster-name">${escHtml(s.name)}</span>
-        <span class="roster-prn">${escHtml(s.prn)}</span>
-        <span class="roster-time">${escHtml(displayTime)}</span>
-      `;
-      elRosterList.prepend(li);   // newest at top
-    });
-
-  } catch (err) {
-    console.warn('[attendance] Poll failed:', err);
-  }
+function connectStream() {
+  const stream = new EventSource('/data_stream');
+  stream.addEventListener('metrics', e => applyMetrics(JSON.parse(e.data)));
+  stream.onerror = () => {
+    stream.close();
+    setText('camera-text', 'Connection lost. Trying again…');
+    setTimeout(() => {
+      connectStream();
+      $('video-stream').src = `/video_feed?${Date.now()}`;
+    }, 3000);
+  };
 }
 
-function escHtml(str) {
-  return String(str)
-    .replace(/&/g,'&amp;').replace(/</g,'&lt;')
-    .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+/* ── Session report ─────────────────────────────────────────── */
+const dialog = $('dialog');
+
+function reportHtml(r) {
+  if (!r.attendance) return `<p>${escHtml(r.error)}</p>`;
+  const { students, total_present: present } = r.attendance;
+  return `${factsHtml(r, present)}
+    <table>
+      <thead><tr><th>Student</th><th>PRN</th><th>Marked at</th></tr></thead>
+      <tbody>${students.map(s => `<tr><td>${escHtml(s.name)}</td><td>${escHtml(s.prn)}</td>
+        <td>${escHtml(s.marked_at.split(' ')[1])}</td></tr>`).join('')
+        || '<tr><td colspan="3">Nobody was marked present.</td></tr>'}</tbody>
+    </table>`;
 }
 
-pollAttendance();
-setInterval(pollAttendance, 3000);
-
-/* ══════════════════════════════════════════════════════════════
-   Gear menu toggle
-   ══════════════════════════════════════════════════════════════ */
-const btnGear    = $('btn-gear');
-const dropMenu   = $('dropdown-menu');
-
-btnGear.addEventListener('click', e => {
-  e.stopPropagation();
-  dropMenu.classList.toggle('hidden');
-});
-document.addEventListener('click', () => dropMenu.classList.add('hidden'));
-
-/* ══════════════════════════════════════════════════════════════
-   Toast helper
-   ══════════════════════════════════════════════════════════════ */
-const toastEl = $('toast');
-let _toastTimer;
-
-function showToast(msg, type = 'info') {
-  toastEl.textContent = msg;
-  toastEl.className   = `show ${type}`;
-  clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3500);
-}
-
-/* ══════════════════════════════════════════════════════════════
-   Export / Reset buttons
-   ══════════════════════════════════════════════════════════════ */
-$('btn-export').addEventListener('click', async () => {
-  dropMenu.classList.add('hidden');
-  try {
-    const r = await fetch('/export_session', { method: 'POST' });
-    const d = await r.json();
-    showToast(`CSV saved: ${d.path}`, 'success');
-  } catch { showToast('Export failed.', 'error'); }
+$('btn-report').addEventListener('click', async () => {
+  $('dialog-body').innerHTML = '<p class="muted">Loading…</p>';
+  dialog.showModal();
+  try { $('dialog-body').innerHTML = reportHtml(await api('/session_report')); }
+  catch (err) { $('dialog-body').innerHTML = `<p>${escHtml(err.message)}</p>`; }
 });
 
-$('btn-export-r').addEventListener('click', async () => {
-  dropMenu.classList.add('hidden');
-  try {
-    const r = await fetch('/export_report', { method: 'POST' });
-    const d = await r.json();
-    showToast(`JSON saved: ${d.path}`, 'success');
-  } catch { showToast('Export failed.', 'error'); }
-});
+$('dialog-close').addEventListener('click', () => dialog.close());
+dialog.addEventListener('click', e => { if (e.target === dialog) dialog.close(); });
+$('btn-export').addEventListener('click',   () => download('/export_session', 'session.csv', 'POST'));
+$('btn-export-r').addEventListener('click', () => download('/export_report', 'report.json', 'POST'));
 
 $('btn-reset').addEventListener('click', async () => {
-  dropMenu.classList.add('hidden');
-  if (!confirm('Reset session? All in-memory logs will be cleared.')) return;
+  if (!confirm('Clear the live view? A running session is ended and saved first.')) return;
+  dialog.close();
   try {
-    await fetch('/reset_session', { method: 'POST' });
-    /* Clear chart */
-    focusChart.data.labels = [];
-    focusChart.data.datasets[0].data = [];
-    focusChart.update('none');
-    /* Clear roster */
-    _knownPrns.clear();
-    elRosterList.innerHTML = '';
-    elRosterEmpty.style.display = 'flex';
-    elBadgeCount.textContent = 0;
-    elPresent.textContent = 0;
-    elRosterCount.textContent = '0 students';
-    showToast('Session reset.', 'info');
-  } catch { showToast('Reset failed.', 'error'); }
+    await api('/reset_session', { method: 'POST' });
+    applySession(null);
+    clearChart();
+    loadAttendance();
+    showToast('Live view cleared.');
+  } catch (err) { showToast(err.message, 'error'); }
 });
 
-/* ══════════════════════════════════════════════════════════════
-   Session Report Modal
-   ══════════════════════════════════════════════════════════════ */
-const modal      = $('report-modal');
-const modalBody  = $('modal-body');
-const btnReport  = $('btn-report');
-const btnClose   = $('modal-close');
-
-btnReport.addEventListener('click', () => {
-  dropMenu.classList.add('hidden');
-  openModal();
-});
-btnClose.addEventListener('click', closeModal);
-modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-
-function openModal() {
-  modal.hidden = false;
-  modal.classList.remove('hidden');
-  modalBody.innerHTML = '<p class="modal-loading">Loading report…</p>';
-  fetchReport();
-}
-function closeModal() {
-  modal.classList.add('hidden');
-  modal.hidden = true;
-}
-
-async function fetchReport() {
-  try {
-    const res  = await fetch('/session_report');
-    const data = await res.json();
-    renderReport(data);
-  } catch {
-    modalBody.innerHTML = '<p style="color:#ef4444">Failed to load report.</p>';
-  }
-}
-
-function renderReport(d) {
-  if (d.error) {
-    modalBody.innerHTML = `<p style="color:#f59e0b">${escHtml(d.error)}</p>`;
-    return;
-  }
-
-  const f = d.focus ?? {};
-  const e = d.emotion ?? {};
-  const b = d.boredom ?? {};
-  const att = d.attendance ?? {};
-
-  /* Attendance rows */
-  const attStudents = att.students ?? [];
-  const attRows = attStudents.length
-    ? attStudents.map(s => `
-        <tr>
-          <td>${escHtml(s.name)}</td>
-          <td style="font-family:monospace;color:#8891c0">${escHtml(s.prn)}</td>
-          <td><span class="attendance-badge">✓ Present</span></td>
-          <td style="font-family:monospace;font-size:0.72rem;color:#4a5280">${escHtml(s.marked_at)}</td>
-        </tr>`).join('')
-    : `<tr><td colspan="4" style="text-align:center;color:#4a5280;padding:16px">
-         No students identified this session.
-       </td></tr>`;
-
-
-  modalBody.innerHTML = `
-    <div class="report-grid">
-      <!-- Focus Block -->
-      <div class="report-block">
-        <h3>📊 Class Focus Analysis</h3>
-        <p>Duration: <strong>${d.session_duration_sec ?? 0}s</strong></p>
-        <p>Records: <strong>${d.total_records ?? 0}</strong></p>
-        <p>Avg Focus: <strong>${f.mean ?? '—'}%</strong></p>
-        <p>Peak: <strong>${f.max ?? '—'}%</strong> · Min: <strong>${f.min ?? '—'}%</strong></p>
-        <p>Focused: <strong>${f.pct_focused ?? 0}%</strong> · Distracted: <strong>${f.pct_distracted ?? 0}%</strong></p>
-        <p>Drowsy Alerts: <strong style="color:${(d.drowsiness_alerts ?? 0) > 0 ? '#ef4444' : '#10b981'}">${d.drowsiness_alerts ?? 0}</strong></p>
-      </div>
-
-      <!-- Emotion / Boredom Block -->
-      <div class="report-block">
-        <h3>🎭 Emotion & Boredom</h3>
-        <p>Peak Emotion: <strong>${escHtml(e.peak ?? '—')}</strong></p>
-        ${Object.entries(e.distribution ?? {}).map(([k,v]) =>
-          `<p>${escHtml(k)}: <strong>${v}%</strong></p>`).join('')}
-        <br>
-        <p>Avg Boredom: <strong>${((b.mean ?? 0)*100).toFixed(1)}%</strong></p>
-        <p>Peak Boredom: <strong>${((b.max ?? 0)*100).toFixed(1)}%</strong></p>
-      </div>
-
-      <!-- Attendance Summary Block -->
-      <div class="report-block">
-        <h3>✅ Attendance Summary</h3>
-        <p>Total Identified: <strong style="color:#10b981">${att.total_present ?? 0} student(s)</strong></p>
-      </div>
-    </div>
-
-    <!-- Full Attendance Table -->
-    <div class="report-block" style="margin-top:0">
-      <h3>📋 Attendance Sheet</h3>
-      <table class="attendance-table">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>PRN</th>
-            <th>Status</th>
-            <th>Time Marked</th>
-          </tr>
-        </thead>
-        <tbody>${attRows}</tbody>
-      </table>
-    </div>
-  `;
-}
-
-/* ══════════════════════════════════════════════════════════════
-   Session Control Bar — load teachers & subjects into dropdowns
-   ══════════════════════════════════════════════════════════════ */
-async function loadSessionDropdowns() {
-  try {
-    const [tRes, sRes] = await Promise.all([
-      fetch('/api/teachers'), fetch('/api/subjects')
-    ]);
-    const { teachers } = await tRes.json();
-    const { subjects  } = await sRes.json();
-
-    teachers.forEach(t => {
-      const opt = document.createElement('option');
-      opt.value = t.id; opt.textContent = t.name;
-      selTeacher.appendChild(opt);
-    });
-    subjects.forEach(s => {
-      const opt = document.createElement('option');
-      opt.value = s.id; opt.textContent = `${s.code} \u2014 ${s.name}`;
-      selSubject.appendChild(opt);
-    });
-  } catch (err) {
-    console.warn('[session] Failed to load dropdowns:', err);
-  }
-}
-loadSessionDropdowns();
-
-/* Start session */
-btnSessionStart.addEventListener('click', async () => {
-  const teacherId = selTeacher.value;
-  const subjectId = selSubject.value;
-  if (!teacherId || !subjectId) {
-    showToast('Select a teacher and subject first.', 'error'); return;
-  }
-  try {
-    const res  = await fetch('/api/session/start', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ teacher_id: +teacherId, subject_id: +subjectId }),
-    });
-    const data = await res.json();
-    if (data.status === 'ok') {
-      _sessionActive = true;
-      btnSessionStart.classList.add('hidden');
-      btnSessionEnd.classList.remove('hidden');
-      selTeacher.disabled = selSubject.disabled = true;
-      showToast(`Session started: ${data.teacher} \u00b7 ${data.subject}`, 'success');
-    } else {
-      showToast(data.msg || 'Failed to start session.', 'error');
-    }
-  } catch { showToast('Failed to start session.', 'error'); }
-});
-
-/* End session */
-btnSessionEnd.addEventListener('click', async () => {
-  if (!confirm('End the current session?')) return;
-  try {
-    const res  = await fetch('/api/session/end', { method: 'POST' });
-    const data = await res.json();
-    if (data.status === 'ok') {
-      _sessionActive = false;
-      btnSessionEnd.classList.add('hidden');
-      btnSessionStart.classList.remove('hidden');
-      selTeacher.disabled = selSubject.disabled = false;
-      showToast('Session ended and saved to database.', 'info');
-    } else {
-      showToast(data.msg || 'Failed to end session.', 'error');
-    }
-  } catch { showToast('Failed to end session.', 'error'); }
-});
-
-/* ══════════════════════════════════════════════════════════════
-   Past Sessions Modal
-   ══════════════════════════════════════════════════════════════ */
-const pastModal       = $('past-modal');
-const pastModalBody   = $('past-modal-body');
-const pastModalClose  = $('past-modal-close');
-const btnPastSessions = $('btn-past-sessions');
-
-btnPastSessions.addEventListener('click', () => {
-  dropMenu.classList.add('hidden');
-  openPastModal();
-});
-pastModalClose.addEventListener('click', () => {
-  pastModal.classList.add('hidden'); pastModal.hidden = true;
-});
-pastModal.addEventListener('click', e => {
-  if (e.target === pastModal) { pastModal.classList.add('hidden'); pastModal.hidden = true; }
-});
-
-async function openPastModal() {
-  pastModal.hidden = false;
-  pastModal.classList.remove('hidden');
-  pastModalBody.innerHTML = '<p class="modal-loading">Loading past sessions\u2026</p>';
-  try {
-    const res  = await fetch('/api/sessions');
-    const data = await res.json();
-    renderPastSessions(data.sessions ?? []);
-  } catch {
-    pastModalBody.innerHTML = '<p style="color:#ef4444">Failed to load sessions.</p>';
-  }
-}
-
-function renderPastSessions(sessions) {
-  if (!sessions.length) {
-    pastModalBody.innerHTML = '<p style="color:#4a5280;text-align:center;padding:24px">No sessions recorded yet.</p>';
-    return;
-  }
-  const rows = sessions.map(s => `
-    <tr class="past-session-row" data-id="${s.id}" style="cursor:pointer">
-      <td>${escHtml(s.teacher)}</td>
-      <td>${escHtml(s.subject)} <span style="color:#4a5280;font-size:0.7rem">${escHtml(s.subject_code)}</span></td>
-      <td style="font-family:monospace;font-size:0.72rem">${escHtml(s.started_at)}</td>
-      <td style="font-family:monospace;font-size:0.72rem">${s.ended_at ? escHtml(s.ended_at) : '<span style="color:#f59e0b">Ongoing</span>'}</td>
-      <td style="text-align:center"><span class="attendance-badge">${s.attendance_count} \ud83d\udc64</span></td>
-    </tr>`).join('');
-
-  pastModalBody.innerHTML = `
-    <p style="color:#4a5280;font-size:0.75rem;margin-bottom:10px">Click a row to view its full report.</p>
-    <table class="attendance-table">
-      <thead><tr>
-        <th>Teacher</th><th>Subject</th><th>Started</th><th>Ended</th><th>Attendance</th>
-      </tr></thead>
-      <tbody>${rows}</tbody>
-    </table>`;
-
-  pastModalBody.querySelectorAll('.past-session-row').forEach(row => {
-    row.addEventListener('click', () => loadPastReport(+row.dataset.id));
-  });
-}
-
-async function loadPastReport(sessionId) {
-  pastModalBody.innerHTML = '<p class="modal-loading">Loading report\u2026</p>';
-  try {
-    const res  = await fetch(`/api/sessions/${sessionId}`);
-    const data = await res.json();
-    const s    = data.session;
-    const d    = data.report;
-
-    const f   = d.focus     ?? {};
-    const e   = d.emotion   ?? {};
-    const b   = d.boredom   ?? {};
-    const att = d.attendance ?? {};
-
-    const attStudents = att.students ?? [];
-    const attRows = attStudents.length
-      ? attStudents.map(st => `
-          <tr>
-            <td>${escHtml(st.name)}</td>
-            <td style="font-family:monospace;color:#8891c0">${escHtml(st.prn)}</td>
-            <td><span class="attendance-badge">\u2713 Present</span></td>
-            <td style="font-family:monospace;font-size:0.72rem;color:#4a5280">${escHtml(st.marked_at)}</td>
-          </tr>`).join('')
-      : `<tr><td colspan="4" style="text-align:center;color:#4a5280;padding:16px">No students identified.</td></tr>`;
-
-    pastModalBody.innerHTML = `
-      <button id="btn-back-sessions" style="background:transparent;border:1px solid var(--border-bright);color:var(--cyan);padding:4px 10px;border-radius:6px;cursor:pointer;font-size:0.75rem;margin-bottom:14px">\u2190 Back to Sessions</button>
-      <div style="color:var(--txt-muted);font-size:0.72rem;margin-bottom:14px">
-        <strong style="color:var(--txt-primary)">${escHtml(s.teacher)}</strong> \u00b7
-        ${escHtml(s.subject)} \u00b7 ${escHtml(s.started_at)}
-        ${s.duration_seconds ? ` \u00b7 ${Math.round(s.duration_seconds/60)} min` : ''}
-      </div>
-      ${d.error ? `<p style="color:#f59e0b">${escHtml(d.error)}</p>` : `
-      <div class="report-grid">
-        <div class="report-block">
-          <h3>\ud83d\udcca Focus Analysis</h3>
-          <p>Avg: <strong>${f.mean ?? '\u2014'}%</strong></p>
-          <p>Focused: <strong>${f.pct_focused ?? 0}%</strong> \u00b7 Distracted: <strong>${f.pct_distracted ?? 0}%</strong></p>
-          <p>Drowsy Alerts: <strong style="color:${(d.drowsiness_alerts??0)>0?'#ef4444':'#10b981'}">${d.drowsiness_alerts ?? 0}</strong></p>
-        </div>
-        <div class="report-block">
-          <h3>\ud83c\udfad Emotion &amp; Boredom</h3>
-          <p>Peak: <strong>${escHtml(e.peak ?? '\u2014')}</strong></p>
-          ${Object.entries(e.distribution ?? {}).map(([k,v]) => `<p>${escHtml(k)}: <strong>${v}%</strong></p>`).join('')}
-          <br><p>Avg Boredom: <strong>${((b.mean??0)*100).toFixed(1)}%</strong></p>
-        </div>
-      </div>
-      <div class="report-block" style="margin-top:0">
-        <h3>\ud83d\udccb Attendance (${att.total_present ?? 0} students)</h3>
-        <table class="attendance-table">
-          <thead><tr><th>Name</th><th>PRN</th><th>Status</th><th>Time</th></tr></thead>
-          <tbody>${attRows}</tbody>
-        </table>
-      </div>`}`;
-
-    $('btn-back-sessions').addEventListener('click', openPastModal);
-  } catch {
-    pastModalBody.innerHTML = '<p style="color:#ef4444">Failed to load report.</p>';
-  }
-}
-
-/* Admin Setup */
-$('btn-admin').addEventListener('click', () => {
-  dropMenu.classList.add('hidden');
-  window.open('/admin', '_blank');
-});
+/* ── Start ──────────────────────────────────────────────────── */
+createChart();
+loadChoices();
+loadAttendance();
+connectStream();
+setInterval(loadAttendance, 3000);
+setInterval(tickClock, 1000);
+setInterval(suggestFromTimetable, 60000);

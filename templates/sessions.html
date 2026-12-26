@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sessions · Smart Classroom</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <script src="/static/js/common.js" defer></script>
+  <script src="/static/js/sessions.js" defer></script>
+</head>
+<body>
+  {% set active = 'sessions' %}
+  {% include '_header.html' %}
+
+  <main id="sessions-page" class="page sessions">
+
+    <section class="card session-list" aria-labelledby="sessions-title">
+      <div class="panel-top">
+        <h1 id="sessions-title">Sessions</h1>
+        <select id="filter-subject" class="hidden" aria-label="Subject"></select>
+      </div>
+      <ul id="session-list"></ul>
+      <p id="sessions-empty" class="empty">Loading…</p>
+    </section>
+
+    <section id="detail" class="card session-detail" aria-label="Session details">
+      <p id="detail-empty" class="empty">Choose a session to see its attendance.</p>
+      <div id="detail-content" class="hidden">
+        <div class="panel-top">
+          <div>
+            <a id="back" class="back" href="#">All sessions</a>
+            <h2 id="detail-title" tabindex="-1"></h2>
+            <p id="detail-meta" class="muted"></p>
+          </div>
+          <button id="btn-download" class="btn btn-primary">Download attendance</button>
+        </div>
+        <div id="detail-facts" class="detail-facts"></div>
+        <div class="attendance-tools">
+          <div class="tabs">
+            <button data-tab="all">All</button>
+            <button data-tab="present">Present</button>
+            <button data-tab="absent">Absent</button>
+          </div>
+          <select id="filter-division" class="hidden" aria-label="Division"></select>
+          <input id="search" type="search" placeholder="Search name, roll or PRN" aria-label="Search students" />
+        </div>
+        <ul id="sheet" class="student-list"></ul>
+        <p id="sheet-empty" class="empty"></p>
+      </div>
+    </section>
+
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -7,6 +7,7 @@ import threading
 import time
 from collections import Counter, deque
 from datetime import datetime
+from typing import NamedTuple
 
 try:
     from phone_detection import PhoneDetector
@@ -14,6 +15,8 @@ try:
 except ImportError as e:
     _PHONE_DETECTOR_AVAILABLE = False
     print(f"[phone] PhoneDetector import failed: {e} – phone detection disabled.")
+
+from face_id import FaceIdentifier, MIN_FACE_WIDTH, match_faces
 
 import mediapipe as mp
 import numpy as np
@@ -44,143 +47,114 @@ def _save_student_info(data):
 # ---------------------------------------------------------------------------
 # Phone detection constants  (YOLOv8-nano, COCO class 67 = cell phone)
 # ---------------------------------------------------------------------------
-_PHONE_CLASS_ID         = 67      # COCO label index for "cell phone"
-_PHONE_CONF             = 0.40    # YOLO confidence threshold
-_PHONE_DETECT_EVERY     = 10      # run YOLO every N frames (keeps FPS smooth)
+_PHONE_CONF             = 0.30    # no phone-free test photo scored above 0.03
+_OBJECT_INTERVAL        = 0.30    # seconds between YOLO runs (own thread)
+_PHONE_WINDOW           = 5       # a phone must show up in 2 of the last 5 runs
 _PHONE_GAZE_DOWN_V      = 0.68    # gaze_v above this = looking DOWN at a device
 _PHONE_SPATIAL_MARGIN   = 0.30    # horizontal margin (fraction of face-box width)
                                   # for associating a phone box to a face
 _PHONE_FOCUS_PENALTY    = 30.0    # extra focus-score penalty per frame, phone-distracted
 
-# LBPH confidence threshold: lower score = better match; 0.0 = perfect.
-# Measured live-webcam confidence ranges (from noise simulation):
-#   Correct match under normal noise:  0 – 139  ← accept these
-#   Wrong cross-person match:          157+      ← reject these
-# 140 sits cleanly between the two populations.
-_LBPH_THRESHOLD = 170.0
-
-# Run LBPH recognition only every N frames to keep the video smooth.
-# In between, the previously cached name/PRN is returned instantly.
-_RECOG_EVERY_N = 8
-
-# Haar cascade shipped with every opencv build – used only for profile loading.
-_CASCADE_PATH = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-_face_cascade  = cv2.CascadeClassifier(_CASCADE_PATH)
-
-# CLAHE instance shared by loader and recognizer (same params = consistent preprocessing)
-_CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+# Consecutive looks that must agree before a student is marked present, and the
+# shortest time between two looks (a full class takes longer than this).
+_MARK_AFTER    = 4
+_LOOK_INTERVAL = 0.25
 
 
-def _augment_face(crop: np.ndarray) -> list:
-    """Return a list of augmented variants of a 200×200 grayscale face crop.
-
-    Augmentations: original + horizontal flip + 3 brightness shifts +
-    2 small rotations.  This gives LBPH 7× more training samples per photo,
-    dramatically reducing label confusion when only 1 reference image exists.
-    """
-    h, w   = crop.shape[:2]
-    cx, cy = w // 2, h // 2
-    out    = [crop]                          # original
-
-    # Horizontal flip
-    out.append(cv2.flip(crop, 1))
-
-    # Brightness shifts (±15, ±30 pixel values)
-    for delta in (+20, -20, +35):
-        shifted = np.clip(crop.astype(np.int16) + delta, 0, 255).astype(np.uint8)
-        out.append(shifted)
-
-    # Small rotations (±8 degrees)
-    for angle in (+8, -8):
-        M   = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
-        rot = cv2.warpAffine(crop, M, (w, h),
-                             borderMode=cv2.BORDER_REFLECT)
-        out.append(rot)
-
-    return out
+def _new_landmarker(num_faces: int, mode=RunningMode.IMAGE):
+    return FaceLandmarker.create_from_options(FaceLandmarkerOptions(
+        base_options = BaseOptions(model_asset_path=_MODEL_PATH),
+        running_mode = mode,
+        num_faces    = num_faces,
+        min_face_detection_confidence = 0.5,
+        min_face_presence_confidence  = 0.5,
+        min_tracking_confidence       = 0.4,
+        output_face_blendshapes       = True,
+        output_facial_transformation_matrixes = False,
+    ))
 
 
-def _load_known_faces() -> tuple[list[str], list[str], "cv2.face.LBPHFaceRecognizer", bool]:
-    names:  list[str] = []
-    prns:   list[str] = []
-    faces:  list      = []
-    labels: list[int] = []
-    identity_map = {}
+def _parse_profile(fname: str, enrolled: dict) -> tuple[str, str] | None:
+    """Split 'name_PRN_index.jpg' (or legacy 'name_PRN.jpg') into (name, PRN)."""
+    stem, ext = os.path.splitext(fname)
+    if ext.lower() not in {".jpg", ".jpeg", ".png"}:
+        return None
+    parts = stem.split("_")
+    if len(parts) >= 3 and parts[-1].isdigit() and (
+            parts[-2].isdigit() or parts[-2] in enrolled):
+        return "_".join(parts[:-2]).strip(), parts[-2].strip()
+    if len(parts) >= 2:
+        return "_".join(parts[:-1]).strip(), parts[-1].strip()
+    return None
+
+
+def profile_photos() -> dict[str, list[str]]:
+    """Return the enrollment photo paths of every student, keyed by PRN."""
+    enrolled, photos = _load_student_info(), {}
+    os.makedirs(_PROFILES_DIR, exist_ok=True)
+    for fname in sorted(os.listdir(_PROFILES_DIR)):
+        parsed = _parse_profile(fname, enrolled)
+        if parsed:
+            photos.setdefault(parsed[1], []).append(os.path.join(_PROFILES_DIR, fname))
+    return photos
+
+
+def delete_profile_photos(prn: str) -> int:
+    """Delete every enrollment photo belonging to *prn*; return how many."""
+    paths = profile_photos().get(prn, [])
+    for path in paths:
+        os.remove(path)
+    return len(paths)
+
+
+class Gallery(NamedTuple):
+    """Enrolled students; row i of *embeddings* belongs to names[i] / prns[i]."""
+    names:      list[str]
+    prns:       list[str]
+    roll_nos:   list[str]
+    embeddings: np.ndarray
+
+
+# (file name, modified time) -> embedding, so enrolling one student does not
+# mean re-reading the photos of the whole class.
+_photo_cache: dict[tuple[str, float], np.ndarray | None] = {}
+
+
+def _load_gallery(identifier: FaceIdentifier) -> Gallery:
+    enrolled = _load_student_info()
+    names:  dict[str, str]  = {}       # PRN -> display name
+    photos: dict[str, list] = {}       # PRN -> embeddings
 
     os.makedirs(_PROFILES_DIR, exist_ok=True)
-    supported = {".jpg", ".jpeg", ".png"}
-
     for fname in sorted(os.listdir(_PROFILES_DIR)):
-        if fname == "student_info.json": continue
-        ext = os.path.splitext(fname)[1].lower()
-        if ext not in supported:
+        parsed = _parse_profile(fname, enrolled)
+        if parsed is None:
+            continue
+        file_name, prn = parsed
+
+        path = os.path.join(_PROFILES_DIR, fname)
+        key  = (fname, os.path.getmtime(path))
+        if key not in _photo_cache:
+            img  = cv2.imread(path)
+            face = identifier.largest_face(img) if img is not None else None
+            _photo_cache[key] = identifier.embed(img, face) if face is not None else None
+        if _photo_cache[key] is None:
+            print(f"[enroll] No usable face in '{fname}' - skipping.")
             continue
 
-        stem  = os.path.splitext(fname)[0]
-        parts = stem.split("_")
-        
-        if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
-            name = "_".join(parts[:-2]).strip()
-            prn  = parts[-2].strip()
-        elif len(parts) >= 2:
-            name = "_".join(parts[:-1]).strip()
-            prn  = parts[-1].strip()
-        else:
-            print(f"[enroll] Skipping '{fname}' – expected Name_PRN format.")
-            continue
+        # student_info.json is the source of truth, so edits show up here.
+        name = enrolled.get(prn, {}).get("name") or file_name.replace("-", " ")
+        names[prn] = name.title() if name.islower() else name
+        photos.setdefault(prn, []).append(_photo_cache[key])
 
-        img_path = os.path.join(_PROFILES_DIR, fname)
-        img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
-        if img is None:
-            print(f"[enroll] Cannot read '{fname}' – skipping.")
-            continue
-
-        ih, iw = img.shape[:2]
-        scale = 1.0
-        if iw > 800:
-            scale = 800.0 / iw
-            small_img = cv2.resize(img, (int(iw * scale), int(ih * scale)))
-        else:
-            small_img = img
-
-        detected = _face_cascade.detectMultiScale(small_img, 1.05, 3, minSize=(30, 30))
-        if len(detected) > 0:
-            x, y, w, h = detected[0]
-            x, y, w, h = int(x / scale), int(y / scale), int(w / scale), int(h / scale)
-            face_crop = img[y:y+h, x:x+w]
-        else:
-            print(f"[enroll] No Haar face in '{fname}'; using full-image crop.")
-            face_crop = img
-
-        face_crop = cv2.resize(face_crop, (200, 200))
-        if face_crop.ndim == 3:
-            face_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
-        face_crop = _CLAHE.apply(face_crop)
-
-        key = (name.lower(), prn)
-        if key not in identity_map:
-            label = len(names)
-            identity_map[key] = label
-            names.append(name.title().replace('-', ' '))
-            prns.append(prn)
-        else:
-            label = identity_map[key]
-
-        variants = _augment_face(face_crop)
-        faces.extend(variants)
-        labels.extend([label] * len(variants))
-
-        print(f"[enroll] {name.title().replace('-', ' ')} (PRN {prn}) – label {label}, {len(variants)} samples from '{fname}'")
-
-    recognizer = cv2.face.LBPHFaceRecognizer_create(radius=2, neighbors=16, grid_x=8, grid_y=8)
-    trained = len(faces) > 0
-    if trained:
-        recognizer.train(faces, np.array(labels, dtype=np.int32))
-        print(f"[enroll] LBPH trained: {len(names)} student(s), {len(faces)} total samples.")
-    else:
-        print("[enroll] WARNING: No profiles found – recognition disabled.")
-
-    return names, prns, recognizer, trained
+    means = [np.mean(photos[prn], axis=0) for prn in names]
+    print(f"[enroll] {len(names)} student(s) ready for recognition.")
+    return Gallery(
+        names      = list(names.values()),
+        prns       = list(names),
+        roll_nos   = [enrolled.get(prn, {}).get("roll_no", "") for prn in names],
+        embeddings = np.array([m / np.linalg.norm(m) for m in means], np.float32).reshape(-1, 128),
+    )
 
 # PhoneDetector encapsulates initialization and detection functions,
 # replacing the legacy _init_phone_detector and _detect_phones.
@@ -366,10 +340,12 @@ def _b(bs: list, name: str) -> float:
     i = _BS_IDX.get(name)
     return float(bs[i].score) if i is not None else 0.0
 
-_emo_hist: deque = deque(maxlen=8)
+# Weakest expression score that counts; anything below reads as "Neutral".
+_EXPRESSION_MIN = 0.30
 
 
-def detect_emotion(bs: list, ear: float = 0.30, roll: float = 0.0) -> str:
+def detect_emotion(bs: list, history: deque, ear: float = 0.30, roll: float = 0.0) -> str:
+    """Return the dominant expression, smoothed over this face's *history*."""
     if not bs:
         return "Neutral"
     _bidx(bs)
@@ -399,14 +375,7 @@ def detect_emotion(bs: list, ear: float = 0.30, roll: float = 0.0) -> str:
     head_tilt  = min(1.0, abs(roll) / 20.0)
     confused   = brow_asym*0.40 + brow_mixed*0.25 + jo*0.10 + head_tilt*0.25
 
-    # Focused: calm brows, mouth closed, stable EAR (not sleepy), no strong expression
-    calm_brow  = max(0.0, 1.0 - (dl + dr + bu) / 0.6)
-    calm_mouth = max(0.0, 1.0 - (jo + sl + sr + fl + fr) / 0.8)
-    calm_eyes  = max(0.0, 1.0 - ear_sig)          # high EAR = eyes open = not sleepy
-    focused    = calm_brow*0.40 + calm_mouth*0.30 + calm_eyes*0.30
-
     scores = {
-        "Focused":   focused,
         "Happy":     happy,
         "Sad":       sad,
         "Angry":     angry,
@@ -416,10 +385,8 @@ def detect_emotion(bs: list, ear: float = 0.30, roll: float = 0.0) -> str:
         "Confused":  confused,
     }
     best, bscore = max(scores.items(), key=lambda x: x[1])
-    emo = best if bscore > 0.10 else "Neutral"
-
-    _emo_hist.append(emo)
-    return Counter(_emo_hist).most_common(1)[0][0]
+    history.append(best if bscore >= _EXPRESSION_MIN else "Neutral")
+    return Counter(history).most_common(1)[0][0]
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +439,7 @@ class BoredomTracker:
 # Database path (shared with app.py — both use the same file)
 # ---------------------------------------------------------------------------
 _DB_PATH  = os.path.join(os.path.dirname(__file__), "classroom.db")
+_LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 _DB_LOCK  = threading.Lock()   # serialises background-thread writes
 
 
@@ -488,6 +456,57 @@ def _db_conn():
 
 
 # ---------------------------------------------------------------------------
+# Session summary (shared by the live report and past sessions)
+# ---------------------------------------------------------------------------
+def summarize_metrics(rows: list[dict]) -> dict:
+    """Summarise metric snapshots into the focus / emotion / phone report."""
+    seen = [r for r in rows if r["face_count"] > 0]   # focus needs a visible face
+    n    = len(seen)
+
+    def pct(count: int, total: int) -> float:
+        return round(count / total * 100, 1) if total else 0.0
+
+    drowsy, run = 0, 0
+    for r in seen:
+        run = run + 1 if r["ear"] < EAR_THRESHOLD else 0
+        if run == 3:
+            drowsy += 1
+
+    phones = [r["phone_alerts"] or 0 for r in rows]
+    fs     = [r["focus_score"] for r in seen]
+    bored  = [r["boredom"]     for r in seen]
+    status = Counter(r["status"]  for r in seen)
+    emo    = Counter(r["emotion"] for r in seen)
+
+    return {
+        "total_records": len(rows),
+        "focus": {
+            "mean":           round(sum(fs) / n, 2) if n else None,
+            "max":            round(max(fs), 2)     if n else None,
+            "min":            round(min(fs), 2)     if n else None,
+            "std":            round(float(np.std(fs)), 2) if n else None,
+            "pct_focused":    pct(status["Focused"], n),
+            "pct_distracted": pct(status["Distracted"], n),
+        },
+        "drowsiness_alerts": drowsy,
+        "phone": {
+            # Consecutive snapshots with a phone count as one alert.
+            "alerts":       sum(1 for prev, cur in zip([0] + phones, phones) if cur and not prev),
+            "pct_time":     pct(sum(1 for p in phones if p), len(phones)),
+            "max_at_once":  max(phones, default=0),
+        },
+        "emotion": {
+            "peak":         emo.most_common(1)[0][0] if emo else "N/A",
+            "distribution": {k: pct(v, n) for k, v in emo.items()},
+        },
+        "boredom": {
+            "mean": round(sum(bored) / n, 3) if n else 0.0,
+            "max":  round(max(bored), 3)     if n else 0.0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Data Logger
 # ---------------------------------------------------------------------------
 class DataLogger:
@@ -497,46 +516,69 @@ class DataLogger:
     Parameters
     ----------
     session_log_id : int | None
-        The active SessionLog PK.  When set, every mark_present() and log()
-        call is persisted to the DB.  When None (no session started yet),
-        data is stored only in memory.
+        The active SessionLog PK.  Attendance and metrics are recorded (in
+        memory and in the DB) only while this is set.  After a session ends its
+        data stays in memory, so the report and exports still work, until the
+        next session starts.
     """
 
     FIELDS = ["timestamp", "ear", "yaw", "pitch", "roll",
-              "focus_score", "status", "emotion", "boredom"]
+              "focus_score", "status", "emotion", "boredom",
+              "face_count", "phone_alerts"]
 
     def __init__(self, session_log_id: int | None = None):
         self.records: list[dict] = []
         # Attendance roster: keyed by PRN so duplicate marks are silently ignored.
         self._attendance: dict[str, dict] = {}
+        # Students the teacher removed: the camera must not mark them again.
+        self._removed: set[str] = set()
         self._session_log_id: int | None  = session_log_id
+        self._report_session_id: int | None = session_log_id
+        self._started_at: datetime | None = None
+        self._ended_at:   datetime | None = None
+        # The capture thread writes while Flask threads bind / read / clear.
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Session binding
     # ------------------------------------------------------------------
     def bind_session(self, session_log_id: int) -> None:
-        """Attach this logger to an active SessionLog row in the DB."""
-        self._session_log_id = session_log_id
+        """Start recording into a SessionLog row, dropping any older data."""
+        with self._lock:
+            self.clear()
+            self._session_log_id = self._report_session_id = session_log_id
+            self._started_at = datetime.now()
         print(f"[db] DataLogger bound to session_log_id={session_log_id}")
 
     def unbind_session(self) -> None:
-        """Detach from the current session (called on session end)."""
-        self._session_log_id = None
+        """Stop recording; the finished session stays available for reports."""
+        with self._lock:
+            self._session_log_id = None
+            self._ended_at = datetime.now()
         print("[db] DataLogger unbound from session.")
 
     # ------------------------------------------------------------------
     # Attendance
     # ------------------------------------------------------------------
-    def mark_present(self, name: str, prn: str, roll_no: str = "") -> None:
-        """Mark a student present in memory and persist to SQLite."""
-        if prn in self._attendance:
-            return   # already marked this session
+    def mark_present(self, name: str, prn: str, roll_no: str = "",
+                     by_teacher: bool = False) -> bool:
+        """Mark a student present in the active session (memory + SQLite).
 
-        marked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        entry = {"name": name, "prn": prn, "marked_at": marked_at}
-        self._attendance[prn] = entry
+        Returns False when no session is running. A student the teacher removed
+        can only be marked again by the teacher.
+        """
+        with self._lock:
+            if self._session_log_id is None:
+                return False
+            if by_teacher:
+                self._removed.discard(prn)
+            if prn in self._attendance or prn in self._removed:
+                return True
 
-        if self._session_log_id is not None:
+            marked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._attendance[prn] = {"name": name, "prn": prn,
+                                     "roll_no": roll_no, "marked_at": marked_at}
+
             with _DB_LOCK:
                 try:
                     conn = _db_conn()
@@ -552,21 +594,44 @@ class DataLogger:
                     print(f"[db] Attendance saved: {name} (PRN {prn})")
                 except Exception as exc:
                     print(f"[db] Attendance write error: {exc}")
-        else:
-            print(f"[attendance] In-memory only (no session): {name} (PRN {prn})")
+            return True
+
+    def remove_attendance(self, prn: str) -> bool:
+        """Undo a present mark. Returns False when no session is running."""
+        with self._lock:
+            if self._session_log_id is None:
+                return False
+            with _DB_LOCK:
+                conn = _db_conn()
+                try:
+                    conn.execute("DELETE FROM attendance_records "
+                                 "WHERE session_log_id = ? AND student_prn = ?",
+                                 (self._session_log_id, prn))
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._attendance.pop(prn, None)
+            self._removed.add(prn)
+            return True
+
+    @property
+    def has_session(self) -> bool:
+        """True while a session runs, and after it ends until the next one."""
+        return self._report_session_id is not None
 
     @property
     def attendance_roster(self) -> list[dict]:
         """Return the current in-memory attendance list sorted by name."""
-        return sorted(self._attendance.values(), key=lambda r: r["name"])
+        with self._lock:
+            return sorted(self._attendance.values(), key=lambda r: r["name"])
 
     # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
     def log(self, ear, yaw, pitch, roll, gaze,
             focus_score, status, emotion, boredom,
-            face_count: int = 0) -> None:
-        """Append a classroom-aggregate snapshot to memory and to SQLite."""
+            face_count: int = 0, phone_alerts: int = 0) -> None:
+        """Append a classroom-aggregate snapshot to the active session."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         record = {
             "timestamp"  : ts,
@@ -579,23 +644,28 @@ class DataLogger:
             "status"     : status,
             "emotion"    : emotion,
             "boredom"    : round(boredom,      3),
+            "face_count" : face_count,
+            "phone_alerts": phone_alerts,
         }
-        self.records.append(record)
+        with self._lock:
+            if self._session_log_id is None:
+                return
+            self.records.append(record)
 
-        if self._session_log_id is not None:
             with _DB_LOCK:
                 try:
                     conn = _db_conn()
                     conn.execute(
                         """INSERT INTO metrics_logs
                            (session_log_id, timestamp, ear, yaw, pitch, roll,
-                            focus_score, status, emotion, boredom, face_count)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            focus_score, status, emotion, boredom, face_count,
+                            phone_alerts)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (self._session_log_id, ts,
                          record["ear"], record["yaw"], record["pitch"],
                          record["roll"], record["focus_score"],
                          record["status"], record["emotion"],
-                         record["boredom"], face_count),
+                         record["boredom"], face_count, phone_alerts),
                     )
                     conn.commit()
                     conn.close()
@@ -607,79 +677,55 @@ class DataLogger:
     # ------------------------------------------------------------------
     def export_csv(self, path: str | None = None) -> str:
         if path is None:
-            os.makedirs("logs", exist_ok=True)
-            path = os.path.join("logs", f"session_{datetime.now():%Y%m%d_%H%M%S}.csv")
+            os.makedirs(_LOGS_DIR, exist_ok=True)
+            path = os.path.join(_LOGS_DIR, f"session_{datetime.now():%Y%m%d_%H%M%S}.csv")
         import csv as _csv
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = _csv.DictWriter(f, fieldnames=self.FIELDS)
             w.writeheader()
             w.writerows({k: v for k, v in r.items() if k in self.FIELDS}
-                        for r in self.records)
+                        for r in list(self.records))
         return path
 
     def generate_report(self) -> dict:
-        if not self.records:
-            return {"error": "No data recorded yet."}
+        with self._lock:
+            records    = list(self.records)
+            attendance = self.attendance_roster
+            session_id = self._report_session_id
+            started    = self._started_at
+            ended      = self._ended_at or datetime.now()
+        if session_id is None:
+            return {"error": "No data recorded yet. Start a session first."}
 
-        n     = len(self.records)
-        fs    = [r["focus_score"] for r in self.records]
-        emos  = [r["emotion"]     for r in self.records]
-        ears  = [r["ear"]         for r in self.records]
-        bored = [r["boredom"]     for r in self.records]
-        stats = [r["status"]      for r in self.records]
-
-        drowsy_alerts, run = 0, 0
-        for e in ears:
-            if e < EAR_THRESHOLD:
-                run += 1
-                if run == 3:
-                    drowsy_alerts += 1
-            else:
-                run = 0
-
-        emo_cnt = Counter(emos)
-
+        measured = (summarize_metrics(records) if records
+                    else {"error": "No engagement data was recorded for this session."})
         return {
             "generated_at"         : datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "session_log_id"       : self._session_log_id,
-            "session_duration_sec" : round(n * 0.5),
-            "total_records"        : n,
-            "focus": {
-                "mean"          : round(sum(fs) / n, 2),
-                "max"           : round(max(fs), 2),
-                "min"           : round(min(fs), 2),
-                "std"           : round(float(np.std(fs)), 2),
-                "pct_focused"   : round(stats.count("Focused")    / n * 100, 1),
-                "pct_distracted": round(stats.count("Distracted") / n * 100, 1),
-            },
-            "drowsiness_alerts": drowsy_alerts,
-            "emotion": {
-                "peak"        : emo_cnt.most_common(1)[0][0],
-                "distribution": {k: round(v / n * 100, 1) for k, v in emo_cnt.items()},
-            },
-            "boredom": {
-                "mean": round(sum(bored) / n, 3),
-                "max" : round(max(bored), 3),
-            },
+            "session_log_id"       : session_id,
+            "session_duration_sec" : round((ended - started).total_seconds()) if started else 0,
+            **measured,
             "attendance": {
-                "total_present": len(self._attendance),
-                "students":      self.attendance_roster,
+                "total_present": len(attendance),
+                "students":      attendance,
             },
         }
 
     def export_report_json(self, path: str | None = None) -> str:
         if path is None:
-            os.makedirs("logs", exist_ok=True)
-            path = os.path.join("logs", f"report_{datetime.now():%Y%m%d_%H%M%S}.json")
+            os.makedirs(_LOGS_DIR, exist_ok=True)
+            path = os.path.join(_LOGS_DIR, f"report_{datetime.now():%Y%m%d_%H%M%S}.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.generate_report(), f, indent=2)
         return path
 
     def clear(self) -> None:
         """Reset in-memory state.  DB rows are permanent and untouched."""
-        self.records.clear()
-        self._attendance.clear()
-        self._session_log_id = None
+        with self._lock:
+            self.records = []
+            self._attendance = {}
+            self._removed = set()
+            self._session_log_id = self._report_session_id = None
+            self._started_at = self._ended_at = None
 
 
 # ===========================================================================
@@ -770,36 +816,34 @@ class VideoCamera:
         print(f"[camera] Webcam ready: {actual_w}x{actual_h} @ {actual_fps:.1f} fps")
         print(f"[camera] Inference downscale target: {self._INFER_W}x{self._INFER_H}")
 
-        # ── Face Recognition: train LBPH on enrolled profiles at startup ──
-        (self._known_names,
-         self._known_prns,
-         self._recognizer,
-         self._recog_ready) = _load_known_faces()
+        # ── Face recognition: everyone in view, in its own thread ────────
+        self.identifier = FaceIdentifier()
+        self._gallery   = _load_gallery(self.identifier)
+        # Faces from the latest look: [{"box", "name", "prn", "score"}, ...].
+        # Replaced as a whole by _identity_loop.
+        self._identified: list[dict] = []
+        self._streaks: dict[str, int] = {}     # PRN -> consecutive looks matched
 
-        # ── Phone Detector (YOLOv8-nano) ───────────────────────────────
+        # ── Object detector (YOLOv8-nano): phones and people ────────────
+        # Runs in its own thread, because full-resolution YOLO is too slow
+        # for the video loop.
         self._phone_detector: PhoneDetector | None = None
         if _PHONE_DETECTOR_AVAILABLE:
             try:
-                self._phone_detector = PhoneDetector(model_path="yolov8n.pt", conf_threshold=0.60)
+                self._phone_detector = PhoneDetector(model_path="yolov8n.pt", conf_threshold=_PHONE_CONF)
             except Exception as e:
                 print(f"[phone] Failed to load PhoneDetector: {e}")
-        
-        self._phone_boxes: list[tuple[int,int,int,int]] = []
-        self._raw_detections: list[dict] = []
-        self._phone_frame_ctr: int = 0   # counts frames since last YOLO run
+
+        # (confirmed phones, people visible) - replaced as a whole by _object_loop
+        self._objects: tuple[list[dict], int] = ([], 0)
+        self._phone_peak: int = 0        # most alerts since the last logged snapshot
 
         # ── MediaPipe: allow up to 10 simultaneous faces (classroom mode) ──
-        opts = FaceLandmarkerOptions(
-            base_options = BaseOptions(model_asset_path=_MODEL_PATH),
-            running_mode = RunningMode.IMAGE,
-            num_faces    = 10,
-            min_face_detection_confidence = 0.5,
-            min_face_presence_confidence  = 0.5,
-            min_tracking_confidence       = 0.4,
-            output_face_blendshapes       = True,
-            output_facial_transformation_matrixes = False,
-        )
-        self.landmarker = FaceLandmarker.create_from_options(opts)
+        # VIDEO mode follows a face from frame to frame, so it is not lost as
+        # easily when a student tilts their head down.
+        self.landmarker = _new_landmarker(num_faces=10, mode=RunningMode.VIDEO)
+        self._video_t0  = time.monotonic()
+        self._video_ts  = -1
 
         self.logger   = DataLogger()
         self._prev_t  = time.time()
@@ -808,16 +852,8 @@ class VideoCamera:
 
         # ── Per-face state dicts (keyed by face index 0..N-1) ──
         # Each entry holds an independent boredom tracker, EAR counter,
-        # focus-score history, and last-known identity cache.
+        # and focus-score history.
         self._face_state: dict[int, dict] = {}
-
-        # ── Name-keyed attendance state (CAMERA level, not face_id level) ──
-        # MediaPipe's face_id ordering is unstable between frames, so
-        # tracking streaks per-name is the only reliable approach.
-        # _name_streak[name] counts consecutive recog-frames that confirmed
-        # that identity; _name_attended is a set of already-marked names.
-        self._name_streak:   dict[str, int] = {}
-        self._name_attended: set[str]       = set()
 
         # ── Producer / consumer decoupling ────────────────────────────────
         # A background daemon thread runs the full capture+inference pipeline
@@ -829,12 +865,16 @@ class VideoCamera:
         self._capture_thread = threading.Thread(
             target=self._capture_loop, daemon=True, name="CaptureThread")
         self._capture_thread.start()
+        threading.Thread(target=self._identity_loop, daemon=True, name="IdentityThread").start()
+        if self._phone_detector is not None:
+            threading.Thread(target=self._object_loop, daemon=True, name="ObjectThread").start()
         print("[camera] Background capture thread started.")
 
         # ── Class-level (aggregated) metrics exposed to the API ──
         self.metrics: dict = {
             # Classroom aggregates
-            "face_count":    0,
+            "face_count":    0,        # faces close enough to measure focus
+            "people_in_view": 0,       # every face found, near or far
             "status":        "No Face",
             "focus_score":   0.0,
             "ear":           0.0,
@@ -865,84 +905,72 @@ class VideoCamera:
                 "boredom":   BoredomTracker(),
                 "ear_ctr":   0,
                 "focus_hist": deque(maxlen=30),
-                # Last known identity for this face slot (cached between recog frames)
-                "name":      "Unknown",
-                "prn":       "—",
-                # Frame counter: recognition runs every _RECOG_EVERY_N frames
-                "recog_ctr": 0,
+                "emotions":  deque(maxlen=8),
             }
         return self._face_state[face_id]
 
-    def _identify_face(self, face_id: int,
-                       full_frame: np.ndarray,
-                       lms: np.ndarray,
-                       scale_x: float, scale_y: float) -> tuple[str, str]:
-        """Crop the face, run LBPH every *_RECOG_EVERY_N* frames, and track
-        attendance using camera-level name-keyed streak counters.
+    def _identity_loop(self) -> None:
+        """Keep identifying everyone in the newest frame and mark attendance."""
+        last_frame = None
+        while True:
+            started = time.monotonic()
+            with self._frame_lock:
+                frame = self._latest_clean_frame
+            if frame is not None and frame is not last_frame:
+                try:
+                    self._identify_everyone(frame)
+                except Exception as exc:
+                    print(f"[recognize] error: {exc}")
+                last_frame = frame
+            time.sleep(max(0.02, _LOOK_INTERVAL - (time.monotonic() - started)))
 
-        Using name-keyed streaks (not face_id-keyed) is critical because
-        MediaPipe re-orders face indices every frame, so face_id=0 in one
-        frame may be a different person in the next.
-        """
-        state = self._get_face_state(face_id)
+    def _identify_everyone(self, frame: np.ndarray) -> None:
+        gallery = self._gallery
+        faces   = self.identifier.detect(frame)
+        usable  = [f for f in faces if f[2] >= MIN_FACE_WIDTH]
+        vectors = np.array([self.identifier.embed(frame, f) for f in usable],
+                           np.float32).reshape(-1, 128)
+        matches = match_faces(vectors, gallery.embeddings)
 
-        if not self._recog_ready:
-            return state["name"], state["prn"]
+        found, streaks = [], {}
+        for face, (idx, score) in zip(usable, matches):
+            x, y, w, h = (int(v) for v in face[:4])
+            known = idx is not None
+            found.append({"box":   (x, y, x + w, y + h),
+                          "name":  gallery.names[idx] if known else "Unknown",
+                          "prn":   gallery.prns[idx]  if known else "—",
+                          "score": round(score, 2)})
+            if known:
+                # Students missing from a look drop out of the dict, which
+                # resets their streak: scattered matches never add up.
+                prn = gallery.prns[idx]
+                streaks[prn] = self._streaks.get(prn, 0) + 1
+                if streaks[prn] >= _MARK_AFTER:
+                    self.logger.mark_present(gallery.names[idx], prn, gallery.roll_nos[idx])
+        for face in faces:
+            if face[2] < MIN_FACE_WIDTH:
+                x, y, w, h = (int(v) for v in face[:4])
+                found.append({"box": (x, y, x + w, y + h), "name": "Unknown", "prn": "—", "score": 0.0})
 
-        # ── Frame-skip: run LBPH only every N frames per face slot ────────
-        state["recog_ctr"] = (state["recog_ctr"] + 1) % _RECOG_EVERY_N
-        if state["recog_ctr"] != 0:
-            return state["name"], state["prn"]
+        before = {f["prn"] for f in self._identified}
+        if {f["prn"] for f in found} != before:
+            print("[recognize] in view: " +
+                  (", ".join(f"{f['name']} ({f['score']:.2f})" for f in found) or "nobody"))
+        self._streaks    = streaks
+        self._identified = found
 
-        # ── Crop face ROI from the full-res frame ─────────────────────────
-        fh, fw = full_frame.shape[:2]
-        xs = np.clip((lms[:, 0] * scale_x).astype(int), 0, fw - 1)
-        ys = np.clip((lms[:, 1] * scale_y).astype(int), 0, fh - 1)
-        x1, y1 = int(xs.min()), int(ys.min())
-        x2, y2 = int(xs.max()), int(ys.max())
-
-        pad_x = max(20, int((x2 - x1) * 0.20))
-        pad_y = max(20, int((y2 - y1) * 0.20))
-        x1 = max(0, x1 - pad_x);  y1 = max(0, y1 - pad_y)
-        x2 = min(fw, x2 + pad_x); y2 = min(fh, y2 + pad_y)
-
-        crop_bgr = full_frame[y1:y2, x1:x2]
-        if crop_bgr.size == 0 or (x2 - x1) < 50 or (y2 - y1) < 50:
-            return state["name"], state["prn"]
-
-        # ── CLAHE + LBPH predict ─────────────────────────────────────
-        gray_crop = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        gray_crop = cv2.resize(gray_crop, (200, 200))
-        gray_crop = _CLAHE.apply(gray_crop)
-
-        label, confidence = self._recognizer.predict(gray_crop)
-
-        if confidence <= _LBPH_THRESHOLD and 0 <= label < len(self._known_names):
-            matched_name = self._known_names[label]
-            matched_prn  = self._known_prns[label]
-        else:
-            matched_name = "Unknown"
-            matched_prn  = "—"
-
-        # Cache in the face slot so overlay shows the right label
-        state["name"] = matched_name
-        state["prn"]  = matched_prn
-
-        # ── Name-keyed attendance streak (survives face_id reshuffling) ────
-        if matched_name != "Unknown":
-            self._name_streak[matched_name] = \
-                self._name_streak.get(matched_name, 0) + 1
-
-            # Mark present after 3 consecutive recognition-frames – fast but
-            # reliable enough given CLAHE + augmentation pipeline.
-            if (self._name_streak[matched_name] >= 3
-                    and matched_name not in self._name_attended):
-                self._name_attended.add(matched_name)
-                self.logger.mark_present(matched_name, matched_prn)
-                print(f"[attendance] Marked: {matched_name} "
-                      f"(PRN {matched_prn}) conf={confidence:.1f}")
-
-        return state["name"], state["prn"]
+    @staticmethod
+    def _who_is_at(face_box, candidates: list[dict]) -> dict | None:
+        """Take the identified face at *face_box* out of *candidates*."""
+        cx, cy = (face_box[0] + face_box[2]) / 2, (face_box[1] + face_box[3]) / 2
+        def distance(c):
+            x1, y1, x2, y2 = c["box"]
+            return np.hypot((x1 + x2) / 2 - cx, (y1 + y2) / 2 - cy) / max(1, x2 - x1)
+        best = min(candidates, key=distance, default=None)
+        if best is None or distance(best) > 0.6:
+            return None
+        candidates.remove(best)
+        return best
 
     def _focus_score(self, face_id: int,
                      ear: float, yaw: float, pitch: float,
@@ -978,90 +1006,20 @@ class VideoCamera:
         smoothed = float(np.mean(state["focus_hist"]))
         return round(smoothed, 1), "Focused" if smoothed >= 60 else "Distracted"
 
-    def _draw_face_overlay(self, frame: np.ndarray, lms: np.ndarray,
-                            face_id: int, face_info: dict,
-                            scale_x: float, scale_y: float) -> None:
-        """Draw iris dots, bounding box, identity label, and phone-alert banner."""
-        gaze_dir        = face_info["gaze"]
-        status          = face_info["status"]
-        score           = face_info["focus_score"]
-        name            = face_info.get("name", "Unknown")
-        prn             = face_info.get("prn",  "—")
-        phone_distracted= face_info.get("phone_distracted", False)
-
-        iris_col = (0, 255, 100) if gaze_dir == "Center" else (0, 80, 255)
-
-        # Box colour: red for phone-alert, green focused, blue distracted, orange unknown
-        if phone_distracted:
-            box_col = (0, 30, 220)          # bright red (BGR)
-        elif name == "Unknown":
-            box_col = (0, 140, 255)         # orange
-        elif status == "Focused":
-            box_col = (0, 220, 0)           # green
-        else:
-            box_col = (0, 60, 220)          # blue
-
-        # Iris circles
-        if len(lms) >= 478:
-            for idx in (LEFT_IRIS, RIGHT_IRIS):
-                cx = int(lms[idx, 0] * scale_x)
-                cy = int(lms[idx, 1] * scale_y)
-                cv2.circle(frame, (cx, cy), 6, iris_col, 2)
-
-        # Bounding box
-        xs = (lms[:, 0] * scale_x).astype(int)
-        ys = (lms[:, 1] * scale_y).astype(int)
-        x1, y1, x2, y2 = xs.min(), ys.min(), xs.max(), ys.max()
-        pad = 12
-        x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
-        x2, y2 = min(frame.shape[1]-1, x2+pad), min(frame.shape[0]-1, y2+pad)
-        thickness = 3 if phone_distracted else 2
-        cv2.rectangle(frame, (x1, y1), (x2, y2), box_col, thickness)
-
-        # Identity label (two lines)
-        label1 = "Unknown Student" if name == "Unknown" else f"{name} | {prn}"
-        label2 = f"Focus: {score:.0f}%"
-
-        font       = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = 0.50
-        line_gap   = 20
-        label_y1   = max(y1 - line_gap - 4, 20)
-        label_y2   = max(y1 - 4, label_y1 + line_gap)
-        cv2.putText(frame, label1, (x1, label_y1), font, font_scale, box_col, 2)
-        cv2.putText(frame, label2, (x1, label_y2), font, font_scale - 0.05,
-                    (200, 200, 200), 1)
-
-        # Phone-distraction banner below the box
-        if phone_distracted:
-            banner_y = min(y2 + 22, frame.shape[0] - 4)
-            cv2.putText(frame, "PHONE DETECTED",
-                        (x1, banner_y), font, 0.52, (0, 30, 255), 2)
-
-    def _draw_hud(self, frame: np.ndarray, m: dict) -> None:
-        """Render the classroom-aggregate HUD strip at the bottom of the frame."""
-        h, w = frame.shape[:2]
-        # Simple semi-opaque bar: draw a filled black rect, then blend only the
-        # ROI — avoids copying the entire full-res frame just for the HUD.
-        roi = frame[h - 70 : h, 0 : w]
-        roi[:] = (roi * 0.45).astype(np.uint8)
-
-        n     = m["face_count"]
-        alerts= m.get("phone_alerts", 0)
-        col   = (0, 220, 0) if m["status"] == "Focused" else (0, 60, 220)
-        p_col = (0, 30, 255) if alerts > 0 else (200, 200, 200)
-
-        line1 = (f"Faces:{n}  Focus:{m['focus_score']:.1f}%"
-                 f"  Status:{m['status']}  Gaze:{m['gaze']}"
-                 f"  FPS:{m['fps']:.1f}")
-        line2 = (f"EAR:{m['ear']:.3f}  Yaw:{m['yaw']:.1f}"
-                 f"  Pitch:{m['pitch']:.1f}  Emotion:{m['emotion']}"
-                 f"  Boredom:{m['boredom']*100:.0f}%"
-                 f"  PhoneAlerts:{alerts}")
-
-        cv2.putText(frame, line1, (10, h - 45),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 2)
-        cv2.putText(frame, line2, (10, h - 18),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.43, p_col, 1)
+    @staticmethod
+    def _draw_person(frame: np.ndarray, box, name: str, phone: bool = False) -> None:
+        """Draw a thin box and a name tag: green = recognised, grey = unknown,
+        red = using a phone."""
+        x1, y1, x2, y2 = (int(v) for v in box)
+        colour = (60, 50, 200) if phone else (110, 110, 110) if name == "Unknown" else (84, 111, 31)
+        label  = f"{name} - phone" if phone else name
+        font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.45
+        (tw, th), _ = cv2.getTextSize(label, font, scale, 1)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
+        top = max(0, y1 - th - 10)
+        cv2.rectangle(frame, (x1 - 1, top), (x1 + tw + 10, top + th + 10), colour, -1)
+        cv2.putText(frame, label, (x1 + 5, top + th + 4), font, scale,
+                    (255, 255, 255), 1, cv2.LINE_AA)
 
     # -----------------------------------------------------------------------
     # Background capture loop  (runs in its own daemon thread)
@@ -1080,6 +1038,24 @@ class VideoCamera:
                         self._latest_jpg = jpg
             except Exception as exc:
                 print(f"[camera] capture loop error: {exc}")
+
+    def _object_loop(self) -> None:
+        """Keep looking for phones and people in the newest clean frame."""
+        recent: deque = deque(maxlen=_PHONE_WINDOW)
+        while True:
+            time.sleep(_OBJECT_INTERVAL)
+            with self._frame_lock:
+                frame = self._latest_clean_frame
+            if frame is None:
+                continue
+            try:
+                phones, people = self._phone_detector.detect(frame)
+            except Exception as exc:
+                print(f"[phone] detection error: {exc}")
+                continue
+            recent.append(phones)
+            hits = [p for p in recent if p]
+            self._objects = (hits[-1] if len(hits) >= 2 else [], people)
 
     # -----------------------------------------------------------------------
     # Public API
@@ -1129,35 +1105,22 @@ class VideoCamera:
         # ── ② Run MediaPipe on the downscaled frame ───────────────────────
         rgb    = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        result = self.landmarker.detect(mp_img)
+        self._video_ts = max(self._video_ts + 1,      # must strictly increase
+                             int((time.monotonic() - self._video_t0) * 1000))
+        result = self.landmarker.detect_for_video(mp_img, self._video_ts)
 
-        # ── ②b Phone detection (YOLO, runs every _PHONE_DETECT_EVERY frames) ─
-        self._phone_frame_ctr = (self._phone_frame_ctr + 1) % _PHONE_DETECT_EVERY
-        if self._phone_frame_ctr == 0 and self._phone_detector is not None:
-            # Detect phones with confidence threshold 0.40 to keep attendance distraction logic working
-            self._raw_detections = self._phone_detector.detect(small, conf=0.40)
-            
-            # Map detections to full-res coordinates for gaze correlation
-            self._phone_boxes = [
-                (
-                    int(d["box"][0] * scale_x),
-                    int(d["box"][1] * scale_y),
-                    int(d["box"][2] * scale_x),
-                    int(d["box"][3] * scale_y)
-                )
-                for d in self._raw_detections
-            ]
-            
-        # Draw visual warnings for detected phones with confidence > 0.60
-        if self._phone_detector is not None and self._raw_detections:
-            self._phone_detector.draw_warnings(frame, self._raw_detections, scale_x=scale_x, scale_y=scale_y)
+        # ── ②b Phones / people found by the object thread ─────────────────
+        phones, people = self._objects
+        phone_boxes = [d["box"] for d in phones]
+        if phones:
+            self._phone_detector.draw_warnings(frame, phones)
 
         # ── ③ Per-face inference loop ─────────────────────────────────────
         face_data: list[dict] = []
+        in_view    = list(self._identified)     # everyone found by the identity thread
+        unmeasured = list(in_view)              # those MediaPipe is too short-sighted for
 
         if result.face_landmarks:
-            n_faces = len(result.face_landmarks)
-
             for face_id, face_lms in enumerate(result.face_landmarks):
                 # Map landmarks to inference-frame pixel coordinates
                 lms  = self._lm_arr(face_lms, infer_w, infer_h)
@@ -1187,20 +1150,19 @@ class VideoCamera:
                 boredom    = face_state["boredom"].update(bs)
                 emotion    = ("Bored"
                               if boredom > 0.5 and face_state["boredom"].ready
-                              else detect_emotion(bs, ear=ear, roll=pose["roll"]))
+                              else detect_emotion(bs, face_state["emotions"], ear=ear, roll=pose["roll"]))
 
-                # ── ③a Identify face & mark attendance ───────────────────
-                name, prn = self._identify_face(
-                    face_id, frame, lms, scale_x, scale_y)
-
-                # ── ③b Phone + gaze spatial correlation ──────────────────
+                # ── ③a Phone + gaze spatial correlation ──────────────────
                 # Build full-res face bbox for spatial test
                 xs_fr = (lms[:, 0] * scale_x).astype(int)
                 ys_fr = (lms[:, 1] * scale_y).astype(int)
                 face_box_fr = (xs_fr.min(), ys_fr.min(),
                                xs_fr.max(), ys_fr.max())
+                # ── ③b Who is this? ──────────────────────────────────────
+                who = self._who_is_at(face_box_fr, unmeasured)
+
                 phone_distracted = _correlate_phone_face(
-                    self._phone_boxes, face_box_fr,
+                    phone_boxes, face_box_fr,
                     gaze["v_ratio"], fh)
 
                 # --- Focus Score (single call, phone penalty included) ---
@@ -1210,8 +1172,9 @@ class VideoCamera:
 
                 face_info = {
                     "face_id":          face_id,
-                    "name":             name,
-                    "prn":              prn,
+                    "name":             who["name"]  if who else "Unknown",
+                    "prn":              who["prn"]   if who else "—",
+                    "confidence":       who["score"] if who else None,
                     "ear":              round(ear, 4),
                     "yaw":              round(pose["yaw"],   2),
                     "pitch":            round(pose["pitch"],  2),
@@ -1228,9 +1191,8 @@ class VideoCamera:
                 }
                 face_data.append(face_info)
 
-                # Draw per-face overlay on the HIGH-RES frame
-                self._draw_face_overlay(frame, lms, face_id, face_info,
-                                        scale_x, scale_y)
+                self._draw_person(frame, who["box"] if who else face_box_fr,
+                                  face_info["name"], phone_distracted)
 
             # ── ④ Aggregate classroom-level metrics ───────────────────────
             n = len(face_data)
@@ -1249,10 +1211,13 @@ class VideoCamera:
             status_vote  = Counter(f["status"]  for f in face_data).most_common(1)[0][0]
             emotion_vote = Counter(f["emotion"] for f in face_data).most_common(1)[0][0]
             gaze_state_v = Counter(f["gaze_state"] for f in face_data).most_common(1)[0][0]
-            phone_alerts = sum(1 for f in face_data if f.get("phone_distracted"))
+            # Any visible phone counts, even if its user's face is hidden.
+            phone_alerts = len(phones)
+            self._phone_peak = max(self._phone_peak, phone_alerts)
 
             self.metrics.update({
                 "face_count":   n,
+                "people_in_view": max(n, len(in_view)),
                 "status":       status_vote,
                 "emotion":      emotion_vote,
                 "focus_score":  avg_focus,
@@ -1276,26 +1241,45 @@ class VideoCamera:
                 self.logger.log(
                     avg_ear, avg_yaw, avg_pitch, avg_roll,
                     gaze_vote, avg_focus, status_vote,
-                    emotion_vote, avg_boredom, face_count=n)
-                self._log_ctr = 0
+                    emotion_vote, avg_boredom, face_count=n,
+                    phone_alerts=self._phone_peak)
+                self._log_ctr = self._phone_peak = 0
 
         else:
             # ── No faces detected ─────────────────────────────────────────
+            # People can still be there with their heads down or turned away.
+            face_hidden = people > 0
             self.metrics.update({
                 "face_count":  0,
-                "status":      "No Face",
+                "people_in_view": len(in_view),
+                "status":      ("Too Far" if in_view else
+                                "Face Hidden" if face_hidden else "No Face"),
                 "emotion":     "N/A",
                 "focus_score": 0.0,
+                "ear":         0.0,
+                "yaw":         0.0,
+                "pitch":       0.0,
+                "roll":        0.0,
+                "boredom":     0.0,
+                "phone_alerts": len(phones),
                 "gaze":        "N/A",
                 "gaze_state":  "N/A",
                 "fps":         round(fps, 1),
                 "face_data":   [],
             })
-            cv2.putText(frame, "No Faces Detected — Waiting for Students",
-                        (max(0, fw // 2 - 280), fh // 2),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 60, 220), 2)
+            # Heads bent over a phone hide the face, so still log phone sightings.
+            self._phone_peak = max(self._phone_peak, len(phones))
+            self._log_ctr += 1
+            if self._log_ctr >= self._LOG_EVERY:
+                if self._phone_peak:
+                    self.logger.log(0.0, 0.0, 0.0, 0.0, "N/A", 0.0, "No Face", "N/A", 0.0,
+                                    face_count=0, phone_alerts=self._phone_peak)
+                self._log_ctr = self._phone_peak = 0
 
-        self._draw_hud(frame, self.metrics)
+        # Students too far away for focus tracking still get a box and a name.
+        for person in unmeasured:
+            self._draw_person(frame, person["box"], person["name"])
+
         # Quality 75 cuts encode time by ~30 % versus 85 with imperceptible
         # visual difference at 1280×720 streamed over a local network.
         _, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
@@ -1315,11 +1299,13 @@ class VideoCamera:
 
 
     def retrain(self) -> dict:
-        (self._known_names,
-         self._known_prns,
-         self._recognizer,
-         self._recog_ready) = _load_known_faces()
-        return {"students": len(self._known_names)}
+        """Reload the enrolled students after one is added, edited or removed."""
+        self._gallery = _load_gallery(self.identifier)
+        return {"students": len(self._gallery.names)}
+
+    def reset_attendance_cache(self) -> None:
+        """Require fresh confirmations, e.g. when a new session starts."""
+        self._streaks = {}
 
     def capture_enrollment_frame(self) -> str | None:
         with self._frame_lock:
